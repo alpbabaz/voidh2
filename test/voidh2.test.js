@@ -799,7 +799,13 @@ describe('voidh2 advanced capabilities (VoidWire.send + WINDOW_UPDATE, VoidWireP
     assert.equal(hedgeRes.json().call, 2);
     assert.ok(client.stats().hedged >= 1);
 
-    // 2. VoidWire.send() with 120 KiB payload (automatic WINDOW_UPDATE)
+    // 2. VoidWire.send() with 120 KiB payload (automatic WINDOW_UPDATE) + Huffman status decoding
+    const { VoidHpack } = await import('../src/index.js');
+    // RFC 7541 Huffman-encoded '429' (0x48, 0x83, 0x64, 0x4f, 0x7f)
+    assert.equal(VoidHpack.decodeStatus(Buffer.from([0x48, 0x83, 0x64, 0x4f, 0x7f]), 0), 429);
+    // Plain ASCII '401' (0x48, 0x03, '4', '0', '1')
+    assert.equal(VoidHpack.decodeStatus(Buffer.from([0x48, 0x03, 0x34, 0x30, 0x31]), 0), 401);
+
     const wire = new VoidWire({
       host: '127.0.0.1',
       port: addr.port,

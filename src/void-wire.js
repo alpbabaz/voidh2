@@ -18,6 +18,58 @@ const H2_STATUS_TABLE = {
   0x8e: 500
 };
 
+// RFC 7541 Static Table indices for common request headers
+const HPACK_STATIC_INDEX = Object.freeze({
+  'accept-charset': 15,
+  'accept-encoding': 16,
+  'accept-language': 17,
+  accept: 19,
+  authorization: 23,
+  'cache-control': 24,
+  'content-length': 28,
+  'content-type': 31,
+  cookie: 32,
+  host: 38,
+  'if-none-match': 41,
+  origin: 45,
+  referer: 51,
+  'user-agent': 58
+});
+
+function decodeHuffmanDigits(buf) {
+  let bitBuf = 0;
+  let bitLen = 0;
+  let out = '';
+
+  for (let i = 0; i < buf.length; i++) {
+    bitBuf = (bitBuf << 8) | buf[i];
+    bitLen += 8;
+
+    while (bitLen >= 5) {
+      const top5 = (bitBuf >>> (bitLen - 5)) & 0x1f;
+      if (top5 <= 2) {
+        out += String(top5);
+        bitLen -= 5;
+      } else if (bitLen >= 6) {
+        const top6 = (bitBuf >>> (bitLen - 6)) & 0x3f;
+        if (top6 >= 0x18 && top6 <= 0x1e) {
+          out += String(top6 - 0x18 + 3);
+          bitLen -= 6;
+        } else {
+          // EOS padding (all 1s)
+          bitLen = 0;
+          break;
+        }
+      } else {
+        break;
+      }
+      bitBuf &= (1 << bitLen) - 1;
+    }
+  }
+  const code = Number.parseInt(out, 10);
+  return out.length === 3 && !Number.isNaN(code) ? code : 0;
+}
+
 /**
  * Minimal zero-dependency HPACK & HTTP/2 binary frame encoder/decoder.
  */
@@ -85,15 +137,26 @@ export const VoidHpack = Object.freeze({
     }
     const b0 = payload[p];
     if (H2_STATUS_TABLE[b0] !== undefined) return H2_STATUS_TABLE[b0];
-    if (p + 4 < payload.length && (b0 & 0x0f) === 8 && payload[p + 1] === 3) {
-      const code = Number.parseInt(payload.toString('ascii', p + 2, p + 5), 10);
-      return Number.isNaN(code) ? 0 : code;
+    // Literal :status (index 8) with 4-bit/6-bit prefix
+    if (p + 1 < payload.length && (b0 === 0x48 || b0 === 0x08 || b0 === 0x18)) {
+      const lenByte = payload[p + 1];
+      const isHuffman = (lenByte & 0x80) !== 0;
+      const strLen = lenByte & 0x7f;
+      if (p + 2 + strLen <= payload.length) {
+        const slice = payload.subarray(p + 2, p + 2 + strLen);
+        if (isHuffman) {
+          return decodeHuffmanDigits(slice);
+        }
+        const code = Number.parseInt(slice.toString('ascii'), 10);
+        return Number.isNaN(code) ? 0 : code;
+      }
     }
     return 0;
   },
 
   /**
    * Encodes a request header block (`:method`, `:path`, `:scheme`, `:authority`, custom headers).
+   * Uses RFC 7541 static table indices for common headers to minimize frame size.
    */
   encodeHeaders({ method = 'GET', path = '/', scheme = 'https', authority = '', headers = {} }) {
     const parts = [];
@@ -111,7 +174,9 @@ export const VoidHpack = Object.freeze({
 
     for (const [k, v] of Object.entries(headers)) {
       if (v === undefined || v === null) continue;
-      parts.push(VoidHpack.encodeLiteral(k.toLowerCase(), String(v), true));
+      const lower = k.toLowerCase();
+      const idx = HPACK_STATIC_INDEX[lower];
+      parts.push(VoidHpack.encodeLiteral(idx ?? lower, String(v), true));
     }
     return Buffer.concat(parts);
   }
@@ -304,7 +369,7 @@ export class VoidWire extends EventEmitter {
           }
           off += 9 + len;
         }
-        rx = off < rx.length ? Buffer.from(rx.subarray(off)) : EMPTY_BUF;
+        rx = off < rx.length ? rx.subarray(off) : EMPTY_BUF;
       });
 
       s.on('error', (err) => {
