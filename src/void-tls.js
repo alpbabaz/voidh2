@@ -98,8 +98,8 @@ export const VOID_DEFAULT_CIPHERS = resolveVoidCiphers([
 
 export const H2_CIPHERS = VOID_DEFAULT_CIPHERS;
 
-const PROFILE_ULTRA_FAST = Object.freeze({
-  name: 'voidUltraFast',
+const PROFILE_FASTMODE = Object.freeze({
+  name: 'fastmode',
   minVersion: 'TLSv1.2',
   maxVersion: 'TLSv1.3',
   voidCiphers: () => {
@@ -112,8 +112,8 @@ const PROFILE_ULTRA_FAST = Object.freeze({
   sessionTimeout: 300
 });
 
-const PROFILE_QUANTUM_HARDENED = Object.freeze({
-  name: 'voidQuantumHardened',
+const PROFILE_STRICT = Object.freeze({
+  name: 'strict',
   minVersion: 'TLSv1.3',
   maxVersion: 'TLSv1.3',
   voidCiphers: () => [
@@ -126,8 +126,8 @@ const PROFILE_QUANTUM_HARDENED = Object.freeze({
   sessionTimeout: 120
 });
 
-const PROFILE_CHACHA_EDGE = Object.freeze({
-  name: 'voidChaChaEdge',
+const PROFILE_CHACHA = Object.freeze({
+  name: 'chacha',
   minVersion: 'TLSv1.2',
   maxVersion: 'TLSv1.3',
   voidCiphers: () => [...VOID_TLS13_CHACHA_ORDER, ...VOID_TLS12_FAST_ORDER],
@@ -137,8 +137,8 @@ const PROFILE_CHACHA_EDGE = Object.freeze({
   sessionTimeout: 300
 });
 
-const PROFILE_COMPATIBLE = Object.freeze({
-  name: 'voidCompatible',
+const PROFILE_COMPAT = Object.freeze({
+  name: 'compat',
   minVersion: 'TLSv1.2',
   voidCiphers: () => [...VOID_TLS13_AES_ORDER, ...VOID_TLS12_FAST_ORDER],
   ciphers() { return resolveVoidCiphers(this.voidCiphers()); },
@@ -148,18 +148,22 @@ const PROFILE_COMPATIBLE = Object.freeze({
 });
 
 /**
- * voidsociety TLS cipher profiles engineered for minimum handshake & encryption latency.
+ * voidh2 TLS cipher profiles tuned for low handshake & encryption latency.
  */
 export const VOID_CIPHER_PROFILES = Object.freeze({
-  voidUltraFast: PROFILE_ULTRA_FAST,
-  voidQuantumHardened: PROFILE_QUANTUM_HARDENED,
-  voidChaChaEdge: PROFILE_CHACHA_EDGE,
-  voidCompatible: PROFILE_COMPATIBLE,
-  // Short aliases
-  ultraFast: PROFILE_ULTRA_FAST,
-  quantumHardened: PROFILE_QUANTUM_HARDENED,
-  chachaPriority: PROFILE_CHACHA_EDGE,
-  compatible: PROFILE_COMPATIBLE
+  fastmode: PROFILE_FASTMODE,
+  strict: PROFILE_STRICT,
+  chacha: PROFILE_CHACHA,
+  compat: PROFILE_COMPAT,
+  // Legacy aliases
+  voidUltraFast: PROFILE_FASTMODE,
+  voidQuantumHardened: PROFILE_STRICT,
+  voidChaChaEdge: PROFILE_CHACHA,
+  voidCompatible: PROFILE_COMPAT,
+  ultraFast: PROFILE_FASTMODE,
+  quantumHardened: PROFILE_STRICT,
+  chachaPriority: PROFILE_CHACHA,
+  compatible: PROFILE_COMPAT
 });
 
 /**
@@ -211,11 +215,11 @@ export function buildServerTlsOptions(tlsOptions = {}, allowHTTP1 = false) {
     );
   }
 
-  const profileName = tlsOptions.cipherProfile ?? 'voidUltraFast';
+  const profileName = tlsOptions.cipherProfile ?? 'fastmode';
   const profile = VOID_CIPHER_PROFILES[profileName];
   if (!profile) {
     throw new VoidH2Error(
-      `Unknown VoidTLS cipherProfile "${String(profileName)}". Available: voidUltraFast, voidQuantumHardened, voidChaChaEdge, voidCompatible`,
+      `Unknown VoidTLS cipherProfile "${String(profileName)}". Available: fastmode, strict, chacha, compat`,
       { code: 'VOID_UNKNOWN_CIPHER_PROFILE' }
     );
   }

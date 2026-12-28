@@ -91,3 +91,8 @@ export {
   createClient,
   createPool
 } from './void-client.js';
+
+export {
+  VoidHpack,
+  VoidWire
+} from './void-wire.js';

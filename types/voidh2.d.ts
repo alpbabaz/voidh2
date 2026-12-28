@@ -151,6 +151,10 @@ export function createSelfSignedCert(options?: {
 }): { key: string; cert: string };
 
 export type VoidCipherProfileName =
+  | 'fastmode'
+  | 'strict'
+  | 'chacha'
+  | 'compat'
   | 'voidUltraFast'
   | 'voidQuantumHardened'
   | 'voidChaChaEdge'
@@ -473,3 +477,63 @@ export const VoidServer: typeof VoidH2Server;
 export const VoidClient: typeof VoidH2Client;
 export const VoidPool: typeof VoidH2Pool;
 export const VoidHttpError: typeof HttpError;
+
+export interface VoidWireBatch {
+  buffer: Buffer;
+  count: number;
+  unitLen: number;
+  dataOffset: number;
+}
+
+export const VoidHpack: Readonly<{
+  encodeInt(prefix: number, tag: number, n: number): Buffer;
+  encodeStr(str: string | Buffer): Buffer;
+  encodeLiteral(nameOrIndex: string | number, value: string, indexed?: boolean): Buffer;
+  frameHeader(length: number, type: number, flags: number, sid: number): Buffer;
+  buildPreface(settingsPairs?: Array<[number, number]>): Buffer;
+  decodeStatus(payload: Buffer, flags: number): number;
+  encodeHeaders(spec: {
+    method?: string;
+    path?: string;
+    scheme?: string;
+    authority?: string;
+    headers?: Record<string, string>;
+  }): Buffer;
+}>;
+
+export class VoidWire extends EventEmitter {
+  socket: import('node:tls').TLSSocket | null;
+  constructor(options: {
+    host: string;
+    port?: number;
+    servername?: string;
+    cipherProfile?: VoidCipherProfileName;
+    ciphers?: string | string[];
+    rejectUnauthorized?: boolean;
+    noDelay?: boolean;
+    keepAliveMs?: number;
+    pingIntervalMs?: number;
+    reconnectDelayMs?: number;
+    settingsPairs?: Array<[number, number]>;
+  });
+  connect(): Promise<void>;
+  compile(spec: {
+    method?: string;
+    path?: string;
+    scheme?: string;
+    authority?: string;
+    headers?: Record<string, string>;
+    body?: string | Buffer | null;
+    count?: number;
+  }): VoidWireBatch;
+  fire(compiled: VoidWireBatch): { minSid: number; maxSid: number } | null;
+  request(spec: {
+    method?: string;
+    path?: string;
+    scheme?: string;
+    authority?: string;
+    headers?: Record<string, string>;
+    body?: string | Buffer | null;
+  }): { minSid: number; maxSid: number } | null;
+  close(): void;
+}

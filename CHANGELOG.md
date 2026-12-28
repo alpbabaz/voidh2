@@ -5,6 +5,11 @@ All notable changes to `voidh2` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-28
+
+### Added
+- **`VoidWire` & `VoidHpack` (`src/void-wire.js`)**: Direct binary HTTP/2 wire client over raw `node:tls` (bypassing `nghttp2`), featuring pre-compiled HPACK frame batches (`wire.compile()` / `wire.fire()`), TLS session resumption, `setNoDelay(true)`, and zero-allocation stream ID patching.
+
 ## [1.0.2] - 2026-12-28
 
 ### Fixed

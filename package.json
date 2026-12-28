@@ -1,6 +1,6 @@
 {
   "name": "voidh2",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "Advanced, zero-dependency Node.js multiplexed networking engine by voidsociety featuring adaptive flow-control, hardware-tuned TLS, protocol shielding, in-memory caching, and resilient connection pooling.",
   "type": "module",
   "main": "./src/index.cjs",
@@ -47,6 +47,10 @@
     "./client": {
       "types": "./types/voidh2.d.ts",
       "import": "./src/void-client.js"
+    },
+    "./wire": {
+      "types": "./types/voidh2.d.ts",
+      "import": "./src/void-wire.js"
     },
     "./cluster": {
       "types": "./types/voidh2.d.ts",

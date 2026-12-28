@@ -656,3 +656,59 @@ describe('voidh2 HTTP/1.1 fallback, multi-session warmup/loadBalance, and VoidSe
     await server.close();
   });
 });
+
+describe('voidh2 VoidWire direct binary HTTP/2 frame engine', () => {
+  it('compiles pre-encoded HPACK batches and fires zero-nghttp2 requests over raw TLS', async () => {
+    const { VoidServer, VoidTLS, VoidWire } = await import('../src/index.js');
+
+    const tls = VoidTLS.createSelfSignedCert();
+    const server = new VoidServer({ preset: 'voidHyper', tls, pingInterval: 0 });
+    server.patch('/api/v10/guilds/123/vanity-url', async (ctx) => {
+      const body = await ctx.readJson();
+      await ctx.json({ updated: body.code });
+    });
+
+    const addr = await server.listen(0, '127.0.0.1');
+    const wire = new VoidWire({
+      host: '127.0.0.1',
+      port: addr.port,
+      servername: 'localhost',
+      cipherProfile: 'fastmode',
+      rejectUnauthorized: false,
+      reconnectDelayMs: 0
+    });
+
+    await wire.connect();
+
+    const batch = wire.compile({
+      method: 'PATCH',
+      path: '/api/v10/guilds/123/vanity-url',
+      authority: 'localhost',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: 'voidsociety' }),
+      count: 2
+    });
+
+    const responses = [];
+    const allDone = new Promise((resolve) => {
+      wire.on('response', (ev) => {
+        if (ev.body.length > 0) {
+          responses.push({ sid: ev.sid, status: ev.status, json: JSON.parse(ev.body.toString('utf8')) });
+          if (responses.length === 2) resolve();
+        }
+      });
+    });
+
+    const fired = wire.fire(batch);
+    assert.deepEqual(fired, { minSid: 1, maxSid: 3 });
+
+    await allDone;
+    assert.equal(responses.length, 2);
+    assert.equal(responses[0].status, 200);
+    assert.deepEqual(responses[0].json, { updated: 'voidsociety' });
+    assert.deepEqual(responses[1].json, { updated: 'voidsociety' });
+
+    wire.close();
+    await server.close();
+  });
+});

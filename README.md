@@ -46,7 +46,7 @@ const server = new VoidServer({
   preset: 'voidHyper',
   tls: {
     ...tls,
-    cipherProfile: 'voidUltraFast'
+    cipherProfile: 'fastmode'
   },
   shield: { rateLimit: 300, windowMs: 10_000 },
   adaptive: true
