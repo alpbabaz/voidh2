@@ -1,0 +1,103 @@
+{
+  "name": "voidh2",
+  "version": "1.0.0",
+  "description": "Advanced, zero-dependency Node.js multiplexed networking engine by voidsociety featuring adaptive flow-control, hardware-tuned TLS, protocol shielding, in-memory caching, and resilient connection pooling.",
+  "type": "module",
+  "main": "./src/index.cjs",
+  "module": "./src/index.js",
+  "types": "./types/voidh2.d.ts",
+  "exports": {
+    ".": {
+      "types": "./types/voidh2.d.ts",
+      "import": "./src/index.js",
+      "require": "./src/index.cjs"
+    },
+    "./core": {
+      "types": "./types/voidh2.d.ts",
+      "import": "./src/void-core.js"
+    },
+    "./tls": {
+      "types": "./types/voidh2.d.ts",
+      "import": "./src/void-tls.js"
+    },
+    "./shield": {
+      "types": "./types/voidh2.d.ts",
+      "import": "./src/void-shield.js"
+    },
+    "./cache": {
+      "types": "./types/voidh2.d.ts",
+      "import": "./src/void-cache.js"
+    },
+    "./codec": {
+      "types": "./types/voidh2.d.ts",
+      "import": "./src/void-codec.js"
+    },
+    "./telemetry": {
+      "types": "./types/voidh2.d.ts",
+      "import": "./src/void-telemetry.js"
+    },
+    "./tuner": {
+      "types": "./types/voidh2.d.ts",
+      "import": "./src/void-tuner.js"
+    },
+    "./server": {
+      "types": "./types/voidh2.d.ts",
+      "import": "./src/void-server.js"
+    },
+    "./client": {
+      "types": "./types/voidh2.d.ts",
+      "import": "./src/void-client.js"
+    },
+    "./cluster": {
+      "types": "./types/voidh2.d.ts",
+      "import": "./src/void-cluster.js"
+    },
+    "./router": {
+      "types": "./types/voidh2.d.ts",
+      "import": "./src/void-router.js"
+    }
+  },
+  "files": [
+    "src/",
+    "types/",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "check": "node -e \"import('./src/index.js').then(() => console.log('ESM OK'))\" && node -e \"require('./src/index.cjs'); console.log('CJS OK')\"",
+    "prepublishOnly": "npm run check && npm test"
+  },
+  "keywords": [
+    "voidh2",
+    "voidsociety",
+    "nodejs",
+    "networking",
+    "multiplexing",
+    "server",
+    "client",
+    "router",
+    "tls13",
+    "connection-pool",
+    "circuit-breaker",
+    "rate-limiter",
+    "cache",
+    "streaming",
+    "zero-dependency"
+  ],
+  "author": "alp <voidsociety>",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "sideEffects": false,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/voidsociety/voidh2.git"
+  },
+  "bugs": {
+    "url": "https://github.com/voidsociety/voidh2/issues"
+  },
+  "homepage": "https://github.com/voidsociety/voidh2#readme"
+}
