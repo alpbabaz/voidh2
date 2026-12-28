@@ -5,6 +5,13 @@ All notable changes to `voidh2` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-28
+
+### Fixed
+- `VoidHpack.decodeStatus`: Added RFC 7541 Huffman digit decoding for status codes (`401`, `403`, `429`, `502`, `503`, etc.).
+- `VoidHpack.encodeHeaders`: Added RFC 7541 static table indexing for common headers.
+- `VoidWire`: Switched partial frame RX slicing to zero-copy `subarray` views.
+
 ## [1.1.0] - 2026-12-28
 
 ### Added
