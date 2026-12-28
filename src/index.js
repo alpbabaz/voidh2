@@ -73,7 +73,9 @@ export {
   H2Context,
   VoidContext,
   Router,
-  VoidRouter
+  VoidRouter,
+  voidCors,
+  voidSecurityHeaders
 } from './void-router.js';
 
 export {
@@ -94,5 +96,6 @@ export {
 
 export {
   VoidHpack,
-  VoidWire
+  VoidWire,
+  VoidWirePool
 } from './void-wire.js';

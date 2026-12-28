@@ -112,6 +112,8 @@ export class VoidH2Client extends EventEmitter {
     this._rrIndex = 0;
     this.timeout = options.timeout ?? 30_000;
     this.retries = options.retries ?? 2;
+    this.dedupe = options.dedupe ?? false;
+    this.hedgeAfterMs = options.hedgeAfterMs ?? 0;
     this.pingInterval = options.pingInterval ?? 30_000;
     this.defaultHeaders = {
       'accept-encoding': 'br, gzip, deflate',
@@ -126,7 +128,9 @@ export class VoidH2Client extends EventEmitter {
     /** @type {Array<{ session: import('node:http2').ClientHttp2Session, activeStreams: number, draining: boolean, pingTimer: NodeJS.Timeout|null }>} */
     this._pool = [];
     this._closed = false;
-    this._stats = { requests: 0, failures: 0 };
+    this._stats = { requests: 0, failures: 0, deduped: 0, hedged: 0 };
+    /** @type {Map<string, Promise<VoidResponse>>} */
+    this._inflight = new Map();
   }
 
   _createSessionEntry() {
@@ -310,14 +314,37 @@ export class VoidH2Client extends EventEmitter {
       });
     }
 
-    this._stats.requests += 1;
     const method = (options.method ?? 'GET').toUpperCase();
+    const shouldDedupe = (options.dedupe ?? this.dedupe) && (method === 'GET' || method === 'HEAD') && !options.responseType && !options.stream;
+
+    if (shouldDedupe) {
+      const key = `${method}:${options.path ?? '/'}`;
+      const existing = this._inflight.get(key);
+      if (existing) {
+        this._stats.deduped += 1;
+        return existing;
+      }
+      const p = this._dispatchRequest(options, method).finally(() => {
+        this._inflight.delete(key);
+      });
+      this._inflight.set(key, p);
+      return p;
+    }
+
+    return this._dispatchRequest(options, method);
+  }
+
+  async _dispatchRequest(options, method) {
+    this._stats.requests += 1;
     const maxRetries = options.retries ?? (IDEMPOTENT_METHODS.has(method) ? this.retries : 0);
+    const hedgeMs = options.hedgeAfterMs ?? this.hedgeAfterMs;
 
     let lastError;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
-        const res = await this._executeOnce(options);
+        const res = hedgeMs > 0 && IDEMPOTENT_METHODS.has(method) && !options.responseType && !options.stream
+          ? await this._executeHedged(options, hedgeMs)
+          : await this._executeOnce(options);
         if (this.circuitBreaker) {
           if (res.status >= 500) this.circuitBreaker.recordFailure();
           else this.circuitBreaker.recordSuccess();
@@ -345,6 +372,57 @@ export class VoidH2Client extends EventEmitter {
     throw lastError;
   }
 
+  _executeHedged(options, hedgeMs) {
+    const ac1 = new AbortController();
+    const ac2 = new AbortController();
+    if (options.signal) {
+      if (options.signal.aborted) return this._executeOnce(options);
+      const onParentAbort = () => { ac1.abort(); ac2.abort(); };
+      options.signal.addEventListener('abort', onParentAbort, { once: true });
+    }
+
+    return new Promise((resolve, reject) => {
+      let done = false;
+      let hedgeTimer = null;
+      let pending = 1;
+      let firstErr = null;
+
+      const finish = (err, res, winnerAc, loserAc) => {
+        if (done) return;
+        if (!err) {
+          done = true;
+          if (hedgeTimer) clearTimeout(hedgeTimer);
+          loserAc.abort();
+          resolve(res);
+          return;
+        }
+        firstErr = firstErr ?? err;
+        pending -= 1;
+        if (pending === 0 && !hedgeTimer) {
+          done = true;
+          reject(firstErr);
+        }
+      };
+
+      this._executeOnce({ ...options, signal: ac1.signal }).then(
+        (res) => finish(null, res, ac1, ac2),
+        (err) => finish(err, null, ac1, ac2)
+      );
+
+      hedgeTimer = setTimeout(() => {
+        hedgeTimer = null;
+        if (done) return;
+        pending += 1;
+        this._stats.hedged += 1;
+        this._executeOnce({ ...options, signal: ac2.signal }).then(
+          (res) => finish(null, res, ac2, ac1),
+          (err) => finish(err, null, ac2, ac1)
+        );
+      }, hedgeMs);
+      hedgeTimer.unref?.();
+    });
+  }
+
   /**
    * Returns live client pool and circuit-breaker telemetry.
    */
@@ -355,6 +433,8 @@ export class VoidH2Client extends EventEmitter {
       activeStreams: this._pool.reduce((acc, e) => acc + e.activeStreams, 0),
       requests: this._stats.requests,
       failures: this._stats.failures,
+      deduped: this._stats.deduped,
+      hedged: this._stats.hedged,
       circuitState: this.circuitBreaker ? this.circuitBreaker.state : 'DISABLED'
     };
   }

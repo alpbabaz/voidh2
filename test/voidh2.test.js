@@ -712,3 +712,130 @@ describe('voidh2 VoidWire direct binary HTTP/2 frame engine', () => {
     await server.close();
   });
 });
+
+describe('voidh2 advanced capabilities (VoidWire.send + WINDOW_UPDATE, VoidWirePool, dedupe, hedge, schema, cors, health)', () => {
+  it('handles large 120KB VoidWire.send(), VoidWirePool, request deduplication, hedged requests, schema validation, voidCors, and server.health()', async () => {
+    const {
+      VoidServer,
+      VoidClient,
+      VoidTLS,
+      VoidWire,
+      VoidWirePool,
+      voidCors,
+      voidSecurityHeaders
+    } = await import('../src/index.js');
+
+    const tls = VoidTLS.createSelfSignedCert();
+    const server = new VoidServer({
+      preset: 'fast',
+      tls: { ...tls, cipherProfile: 'fastmode' },
+      pingInterval: 0,
+      shield: false
+    });
+
+    server.use(voidCors({ origin: 'https://app.voidsociety.dev' }), voidSecurityHeaders());
+
+    let hits = 0;
+    server.get('/dedupe', async (ctx) => {
+      hits += 1;
+      await new Promise((r) => setTimeout(r, 25));
+      await ctx.voidOk({ hits });
+    });
+
+    let hedgeCalls = 0;
+    server.get('/hedge', async (ctx) => {
+      hedgeCalls += 1;
+      if (hedgeCalls === 1) {
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      await ctx.json({ call: hedgeCalls });
+    });
+
+    server.post('/validated', async (ctx) => {
+      const body = await ctx.readJson({
+        required: ['email'],
+        types: { email: 'string', age: 'number' }
+      });
+      await ctx.voidOk(body, 201);
+    });
+
+    const bigText = 'V'.repeat(120 * 1024); // 120 KiB (> 64 KiB initial window -> tests WINDOW_UPDATE)
+    server.get('/big-wire', (ctx) => ctx.text(bigText));
+
+    const addr = await server.listen(0, '127.0.0.1');
+    const origin = `https://127.0.0.1:${addr.port}`;
+
+    // 1. VoidClient dedupe (10 parallel GETs -> 1 upstream hit) + hedge + schema + cors
+    const client = new VoidClient(origin, {
+      preset: 'fast',
+      tls: { rejectUnauthorized: false },
+      maxConnections: 2,
+      pingInterval: 0
+    });
+
+    const deduped = await Promise.all(
+      Array.from({ length: 10 }, () => client.get('/dedupe', { dedupe: true }))
+    );
+    assert.equal(hits, 1);
+    assert.equal(client.stats().deduped, 9);
+    assert.equal(deduped[0].headers['access-control-allow-origin'], 'https://app.voidsociety.dev');
+    assert.equal(deduped[0].headers['x-content-type-options'], 'nosniff');
+
+    // Preflight OPTIONS
+    const preflight = await client.request({ method: 'OPTIONS', path: '/dedupe' });
+    assert.equal(preflight.status, 204);
+
+    // Schema validation 400 vs 201
+    const badSchema = await client.post('/validated', { age: 'not-a-number', email: 'a@b.c' });
+    assert.equal(badSchema.status, 400);
+    assert.equal(badSchema.json().error, 'VOID_VALIDATION_ERROR');
+
+    const okSchema = await client.post('/validated', { email: 'alp@v0idsociety.dev', age: 25 });
+    assert.equal(okSchema.status, 201);
+
+    // Hedged request (2nd request finishes faster than 80ms 1st request)
+    const hedgeRes = await client.get('/hedge', { hedgeAfterMs: 15 });
+    assert.equal(hedgeRes.status, 200);
+    assert.equal(hedgeRes.json().call, 2);
+    assert.ok(client.stats().hedged >= 1);
+
+    // 2. VoidWire.send() with 120 KiB payload (automatic WINDOW_UPDATE)
+    const wire = new VoidWire({
+      host: '127.0.0.1',
+      port: addr.port,
+      servername: 'localhost',
+      cipherProfile: 'fastmode',
+      rejectUnauthorized: false,
+      reconnectDelayMs: 0
+    });
+    await wire.connect();
+    const bigRes = await wire.send({ path: '/big-wire', authority: 'localhost' });
+    assert.equal(bigRes.status, 200);
+    assert.equal(bigRes.body.length, 120 * 1024);
+
+    // 3. VoidWirePool
+    const wirePool = new VoidWirePool({
+      host: '127.0.0.1',
+      port: addr.port,
+      servername: 'localhost',
+      connections: 2,
+      rejectUnauthorized: false,
+      reconnectDelayMs: 0
+    });
+    await wirePool.connect();
+    const pRes = await wirePool.send({ path: '/dedupe', authority: 'localhost' });
+    assert.equal(pRes.status, 200);
+    assert.equal(pRes.json().void, 'ok');
+
+    // 4. server.health()
+    const health = server.health();
+    assert.equal(health.status, 'healthy');
+    assert.equal(health.engine, 'voidh2');
+    assert.ok(health.memoryRssMb > 0);
+
+    wirePool.close();
+    wire.close();
+    await client.close();
+    await server.close();
+  });
+});

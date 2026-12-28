@@ -3,6 +3,11 @@ import type { EventEmitter } from 'node:events';
 import type { Readable } from 'node:stream';
 
 export type H2PresetName =
+  | 'default'
+  | 'fast'
+  | 'lowlatency'
+  | 'strict'
+  | 'stream'
   | 'voidStandard'
   | 'voidHyper'
   | 'voidZeroLatency'
@@ -292,7 +297,11 @@ export class H2Context {
   status(code: number): this;
   readBuffer(maxBytes?: number): Promise<Buffer>;
   readText(maxBytes?: number): Promise<string>;
-  readJson<T = unknown>(maxBytes?: number): Promise<T>;
+  readJson<T = unknown>(optionsOrMaxBytes?: number | {
+    required?: string[];
+    types?: Record<string, 'string' | 'number' | 'boolean' | 'object' | 'array'>;
+    maxBytes?: number;
+  }): Promise<T>;
   readForm(maxBytes?: number): Promise<Record<string, string>>;
   readMultipart(maxBytes?: number): Promise<{
     fields: Record<string, string>;
@@ -390,6 +399,16 @@ export class VoidH2Server extends EventEmitter {
 
   updateSettings(newSettings: H2Settings): H2Settings;
   metrics(): ServerMetrics;
+  health(): {
+    status: 'healthy' | 'degraded';
+    engine: string;
+    uptimeSec: number;
+    memoryRssMb: number;
+    activeSessions: number;
+    activeStreams: number;
+    errorRate: number;
+    latency: TelemetrySnapshot;
+  };
   listen(port?: number, host?: string): Promise<{ port: number; address: string; family: string }>;
   close(timeoutMs?: number): Promise<void>;
 }
@@ -406,6 +425,8 @@ export interface ClientOptions {
   timeout?: number;
   retries?: number;
   pingInterval?: number;
+  dedupe?: boolean;
+  hedgeAfterMs?: number;
   headers?: Record<string, string>;
   circuitBreaker?: boolean | { failureThreshold?: number; resetTimeoutMs?: number };
 }
@@ -418,6 +439,8 @@ export interface ClientRequestOptions {
   timeout?: number;
   signal?: AbortSignal;
   retries?: number;
+  dedupe?: boolean;
+  hedgeAfterMs?: number;
   responseType?: 'buffer' | 'stream';
   stream?: boolean;
   priority?: { weight?: number; parent?: number; exclusive?: boolean };
@@ -527,6 +550,21 @@ export class VoidWire extends EventEmitter {
     count?: number;
   }): VoidWireBatch;
   fire(compiled: VoidWireBatch): { minSid: number; maxSid: number } | null;
+  send(spec: {
+    method?: string;
+    path?: string;
+    scheme?: string;
+    authority?: string;
+    headers?: Record<string, string>;
+    body?: string | Buffer | null;
+  }): Promise<{
+    sid: number;
+    status: number;
+    ok: boolean;
+    body: Buffer;
+    text(): string;
+    json<T = unknown>(): T;
+  }>;
   request(spec: {
     method?: string;
     path?: string;
@@ -537,3 +575,28 @@ export class VoidWire extends EventEmitter {
   }): { minSid: number; maxSid: number } | null;
   close(): void;
 }
+
+export class VoidWirePool {
+  wires: VoidWire[];
+  constructor(options: ConstructorParameters<typeof VoidWire>[0] & { connections?: number });
+  connect(): Promise<void>;
+  next(): VoidWire;
+  compile(spec: Parameters<VoidWire['compile']>[0]): VoidWireBatch;
+  fire(compiled: VoidWireBatch): { minSid: number; maxSid: number } | null;
+  send(spec: Parameters<VoidWire['send']>[0]): ReturnType<VoidWire['send']>;
+  close(): void;
+}
+
+export function voidCors(options?: {
+  origin?: string | string[];
+  methods?: string;
+  headers?: string;
+  credentials?: boolean;
+  maxAge?: number;
+}): RouteHandler;
+
+export function voidSecurityHeaders(options?: {
+  hsts?: string;
+  frameOptions?: string;
+  referrerPolicy?: string;
+}): RouteHandler;

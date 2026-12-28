@@ -245,18 +245,53 @@ export class H2Context {
   }
 
   /**
-   * Reads and parses the request body as JSON.
-   * @param {number} [maxBytes]
+   * Reads and parses the request body as JSON, with optional zero-dependency schema validation.
+   * @param {number|{ required?: string[], types?: Record<string, 'string'|'number'|'boolean'|'object'|'array'>, maxBytes?: number }} [optionsOrMaxBytes]
    * @returns {Promise<any>}
    */
-  async readJson(maxBytes) {
+  async readJson(optionsOrMaxBytes) {
+    const isSchema = optionsOrMaxBytes !== null && typeof optionsOrMaxBytes === 'object';
+    const maxBytes = isSchema ? optionsOrMaxBytes.maxBytes : optionsOrMaxBytes;
     const raw = await this.readText(maxBytes);
-    if (!raw) return null;
+    if (!raw) {
+      if (isSchema && optionsOrMaxBytes.required?.length) {
+        throw HttpError.badRequest('Request body is required', { missing: optionsOrMaxBytes.required });
+      }
+      return null;
+    }
+    let parsed;
     try {
-      return JSON.parse(raw);
+      parsed = JSON.parse(raw);
     } catch (err) {
       throw HttpError.badRequest('Invalid JSON payload', { reason: err.message });
     }
+
+    if (isSchema && parsed !== null && typeof parsed === 'object') {
+      if (Array.isArray(optionsOrMaxBytes.required)) {
+        for (const field of optionsOrMaxBytes.required) {
+          if (parsed[field] === undefined || parsed[field] === null || parsed[field] === '') {
+            throw new HttpError(400, `Missing required field "${field}"`, {
+              code: 'VOID_VALIDATION_ERROR',
+              details: { field, rule: 'required' }
+            });
+          }
+        }
+      }
+      if (optionsOrMaxBytes.types) {
+        for (const [field, expected] of Object.entries(optionsOrMaxBytes.types)) {
+          if (parsed[field] === undefined) continue;
+          const actual = Array.isArray(parsed[field]) ? 'array' : typeof parsed[field];
+          if (actual !== expected) {
+            throw new HttpError(400, `Field "${field}" expected ${expected}, got ${actual}`, {
+              code: 'VOID_VALIDATION_ERROR',
+              details: { field, expected, actual }
+            });
+          }
+        }
+      }
+    }
+
+    return parsed;
   }
 
   /**
@@ -973,3 +1008,59 @@ export class Router {
 
 export const VoidContext = H2Context;
 export const VoidRouter = Router;
+
+/**
+ * Built-in zero-dependency CORS middleware with automatic `OPTIONS` preflight handling.
+ * @param {object} [options]
+ * @param {string|string[]} [options.origin='*']
+ * @param {string} [options.methods='GET,POST,PUT,PATCH,DELETE,OPTIONS']
+ * @param {string} [options.headers='Content-Type,Authorization,X-Requested-With']
+ * @param {boolean} [options.credentials=false]
+ * @param {number} [options.maxAge=86400]
+ */
+export function voidCors(options = {}) {
+  const allowOrigin = options.origin ?? '*';
+  const methods = options.methods ?? 'GET,POST,PUT,PATCH,DELETE,OPTIONS';
+  const headers = options.headers ?? 'Content-Type,Authorization,X-Requested-With';
+  const credentials = Boolean(options.credentials);
+  const maxAge = String(options.maxAge ?? 86400);
+
+  return async (ctx, next) => {
+    const reqOrigin = ctx.get('origin');
+    const resolvedOrigin = Array.isArray(allowOrigin)
+      ? (reqOrigin && allowOrigin.includes(reqOrigin) ? reqOrigin : allowOrigin[0])
+      : allowOrigin;
+
+    ctx.set('access-control-allow-origin', resolvedOrigin);
+    ctx.set('access-control-allow-methods', methods);
+    ctx.set('access-control-allow-headers', headers);
+    if (credentials) ctx.set('access-control-allow-credentials', 'true');
+    if (resolvedOrigin !== '*') ctx.set('vary', 'origin');
+
+    if (ctx.method === 'OPTIONS') {
+      ctx.set('access-control-max-age', maxAge);
+      await ctx.send(null, 204);
+      return;
+    }
+    await next();
+  };
+}
+
+/**
+ * Built-in zero-dependency HTTP security headers middleware.
+ */
+export function voidSecurityHeaders(options = {}) {
+  const hsts = options.hsts ?? 'max-age=31536000; includeSubDomains';
+  const frameOptions = options.frameOptions ?? 'DENY';
+  const referrerPolicy = options.referrerPolicy ?? 'strict-origin-when-cross-origin';
+
+  return async (ctx, next) => {
+    ctx.set('x-content-type-options', 'nosniff');
+    ctx.set('x-frame-options', frameOptions);
+    ctx.set('referrer-policy', referrerPolicy);
+    if (ctx.scheme === 'https' && hsts) {
+      ctx.set('strict-transport-security', hsts);
+    }
+    await next();
+  };
+}

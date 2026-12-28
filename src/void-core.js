@@ -142,12 +142,17 @@ const PRESET_STREAM = Object.freeze({
  * voidsociety curated HTTP/2 configuration profiles.
  */
 export const VoidPresets = Object.freeze({
+  default: PRESET_STANDARD,
+  fast: PRESET_HYPER,
+  lowlatency: PRESET_ZERO_LATENCY,
+  strict: PRESET_FORTRESS,
+  stream: PRESET_STREAM,
+  // Legacy / compatibility aliases
   voidStandard: PRESET_STANDARD,
   voidHyper: PRESET_HYPER,
   voidZeroLatency: PRESET_ZERO_LATENCY,
   voidFortress: PRESET_FORTRESS,
   voidStream: PRESET_STREAM,
-  // Short compatibility aliases
   standard: PRESET_STANDARD,
   highThroughput: PRESET_HYPER,
   lowLatency: PRESET_ZERO_LATENCY,

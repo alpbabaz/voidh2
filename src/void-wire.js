@@ -1,10 +1,12 @@
 import tls from 'node:tls';
 import { EventEmitter } from 'node:events';
 import { VOID_CIPHER_PROFILES, resolveVoidCiphers } from './void-tls.js';
+import { VoidH2Error } from './void-errors.js';
 
 const H2_PREFACE = Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n', 'ascii');
 const H2_SETTINGS_ACK = Buffer.from([0, 0, 0, 4, 1, 0, 0, 0, 0]);
 const H2_PING_FRAME = Buffer.from([0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+const EMPTY_BUF = Buffer.alloc(0);
 
 const H2_STATUS_TABLE = {
   0x88: 200,
@@ -50,6 +52,16 @@ export const VoidHpack = Object.freeze({
     return h;
   },
 
+  buildWindowUpdate(sid, increment) {
+    const f = Buffer.allocUnsafe(13);
+    f.writeUIntBE(4, 0, 3);
+    f[3] = 8; // WINDOW_UPDATE
+    f[4] = 0;
+    f.writeUInt32BE(sid >>> 0, 5);
+    f.writeUInt32BE(increment & 0x7fffffff, 9);
+    return f;
+  },
+
   buildPreface(settingsPairs = [[1, 65536], [2, 0], [3, 4294967295], [4, 2147483647], [5, 16777215], [6, 262144]]) {
     const s = Buffer.allocUnsafe(9 + settingsPairs.length * 6);
     s.writeUIntBE(settingsPairs.length * 6, 0, 3);
@@ -85,18 +97,14 @@ export const VoidHpack = Object.freeze({
    */
   encodeHeaders({ method = 'GET', path = '/', scheme = 'https', authority = '', headers = {} }) {
     const parts = [];
-    // :scheme
     parts.push(Buffer.from([scheme === 'http' ? 0x86 : 0x87]));
-    // :method
     if (method === 'GET') parts.push(Buffer.from([0x82]));
     else if (method === 'POST') parts.push(Buffer.from([0x83]));
     else parts.push(VoidHpack.encodeLiteral(2, method, false));
 
-    // :path
     if (path === '/') parts.push(Buffer.from([0x84]));
     else parts.push(VoidHpack.encodeLiteral(4, path, false));
 
-    // :authority
     if (authority) {
       parts.push(VoidHpack.encodeLiteral(1, authority, true));
     }
@@ -111,8 +119,8 @@ export const VoidHpack = Object.freeze({
 
 /**
  * Direct binary HTTP/2 wire client over raw `node:tls` (bypasses `nghttp2` completely).
- * Engineered for pre-encoded frame bursts, TLS session resumption, `setNoDelay(true)`,
- * and microsecond-level dispatch latency.
+ * Supports both pre-compiled zero-allocation `fire()` bursts and Promise-based `send()`,
+ * automatic `WINDOW_UPDATE` flow control, TLS session resumption, and `setNoDelay(true)`.
  */
 export class VoidWire extends EventEmitter {
   /**
@@ -120,7 +128,7 @@ export class VoidWire extends EventEmitter {
    * @param {string} options.host - IP or hostname to connect to.
    * @param {number} [options.port=443]
    * @param {string} [options.servername] - TLS SNI hostname (defaults to `host`).
-   * @param {'voidUltraFast'|'voidQuantumHardened'|'voidChaChaEdge'|'voidCompatible'} [options.cipherProfile='voidUltraFast']
+   * @param {'fastmode'|'strict'|'chacha'|'compat'} [options.cipherProfile='fastmode']
    * @param {string|string[]} [options.ciphers] - Optional `VOID_*` or OpenSSL cipher list.
    * @param {boolean} [options.rejectUnauthorized=true]
    * @param {boolean} [options.noDelay=true]
@@ -161,10 +169,12 @@ export class VoidWire extends EventEmitter {
     this._pingTimer = null;
     this._reconnectTimer = null;
     this._statuses = new Map();
+    /** @type {Map<number, { resolve: Function, reject: Function, status: number, chunks: Buffer[] }>} */
+    this._pending = new Map();
   }
 
   /**
-   * Connects the underlying TLS socket and sends the HTTP/2 preface + SETTINGS.
+   * Connects the underlying TLS socket, sends HTTP/2 preface + SETTINGS + initial connection WINDOW_UPDATE.
    * @returns {Promise<void>}
    */
   connect() {
@@ -187,7 +197,8 @@ export class VoidWire extends EventEmitter {
       s.once('secureConnect', () => {
         this._sid = 1;
         this.socket = s;
-        s.write(this._initBuffer);
+        // Send Preface + SETTINGS + 16 MiB connection-level WINDOW_UPDATE
+        s.write(Buffer.concat([this._initBuffer, VoidHpack.buildWindowUpdate(0, 16 * 1024 * 1024)]));
         if (this.pingIntervalMs > 0 && !this._pingTimer) {
           this._pingTimer = setInterval(() => {
             if (this.socket?.writable) this.socket.write(H2_PING_FRAME);
@@ -199,7 +210,7 @@ export class VoidWire extends EventEmitter {
         resolve();
       });
 
-      let rx = Buffer.alloc(0);
+      let rx = EMPTY_BUF;
       s.on('data', (chunk) => {
         rx = rx.length ? Buffer.concat([rx, chunk]) : chunk;
         let off = 0;
@@ -224,26 +235,76 @@ export class VoidWire extends EventEmitter {
           } else if (type === 3 && len >= 4) {
             const errCode = rx.readUInt32BE(off + 9);
             this._statuses.delete(sid);
+            const pending = this._pending.get(sid);
+            if (pending) {
+              this._pending.delete(sid);
+              pending.reject(new VoidH2Error(`Wire stream ${sid} reset (${errCode})`, { code: 'VOID_STREAM_RESET', http2Code: errCode }));
+            }
             this.emit('rst', { sid, errCode });
           } else if (sid > 0) {
             if (type === 1) {
               const status = VoidHpack.decodeStatus(rx.subarray(off + 9, off + 9 + len), flags);
               this._statuses.set(sid, status);
+              const pending = this._pending.get(sid);
+              if (pending) pending.status = status;
+
               if (flags & 1) {
                 this._statuses.delete(sid);
-                this.emit('response', { sid, status, body: Buffer.alloc(0), endStream: true });
+                if (pending) {
+                  this._pending.delete(sid);
+                  pending.resolve({
+                    sid,
+                    status,
+                    ok: status >= 200 && status < 300,
+                    body: EMPTY_BUF,
+                    text: () => '',
+                    json: () => null
+                  });
+                }
+                this.emit('response', { sid, status, body: EMPTY_BUF, endStream: true });
               }
             } else if (type === 0) {
               const status = this._statuses.get(sid) ?? 0;
-              const body = len > 0 ? Buffer.from(rx.subarray(off + 9, off + 9 + len)) : Buffer.alloc(0);
+              const body = len > 0 ? Buffer.from(rx.subarray(off + 9, off + 9 + len)) : EMPTY_BUF;
               const endStream = Boolean(flags & 1);
+
+              // Replenish flow-control window for large streaming payloads
+              if (len > 0 && !endStream && s.writable) {
+                s.write(Buffer.concat([
+                  VoidHpack.buildWindowUpdate(0, len),
+                  VoidHpack.buildWindowUpdate(sid, len)
+                ]));
+              }
+
+              const pending = this._pending.get(sid);
+              if (pending) {
+                if (body.length > 0) pending.chunks.push(body);
+                if (endStream) {
+                  this._pending.delete(sid);
+                  const full = pending.chunks.length === 1
+                    ? pending.chunks[0]
+                    : pending.chunks.length === 0
+                      ? EMPTY_BUF
+                      : Buffer.concat(pending.chunks);
+                  pending.chunks.length = 0;
+                  pending.resolve({
+                    sid,
+                    status: pending.status || status,
+                    ok: (pending.status || status) >= 200 && (pending.status || status) < 300,
+                    body: full,
+                    text: () => full.toString('utf8'),
+                    json: () => (full.length ? JSON.parse(full.toString('utf8')) : null)
+                  });
+                }
+              }
+
               if (endStream) this._statuses.delete(sid);
               this.emit('response', { sid, status, body, endStream });
             }
           }
           off += 9 + len;
         }
-        rx = off < rx.length ? Buffer.from(rx.subarray(off)) : Buffer.alloc(0);
+        rx = off < rx.length ? Buffer.from(rx.subarray(off)) : EMPTY_BUF;
       });
 
       s.on('error', (err) => {
@@ -258,6 +319,10 @@ export class VoidWire extends EventEmitter {
       s.on('close', () => {
         if (this.socket === s) this.socket = null;
         this._statuses.clear();
+        for (const [sid, p] of this._pending) {
+          p.reject(new VoidH2Error(`Wire connection closed before stream ${sid} completed`, { code: 'VOID_WIRE_CLOSED' }));
+        }
+        this._pending.clear();
         this.emit('close');
         if (!this._closed && this.reconnectDelayMs > 0) {
           this._reconnectTimer = setTimeout(() => {
@@ -272,15 +337,6 @@ export class VoidWire extends EventEmitter {
   /**
    * Pre-compiles a batch of `count` identical HTTP/2 `HEADERS` (+ optional `DATA`) frames
    * into a single contiguous Buffer for zero-allocation `fire()`.
-   *
-   * @param {object} spec
-   * @param {string} [spec.method='GET']
-   * @param {string} [spec.path='/']
-   * @param {string} [spec.scheme='https']
-   * @param {string} [spec.authority]
-   * @param {Record<string, string>} [spec.headers]
-   * @param {string|Buffer|null} [spec.body=null]
-   * @param {number} [spec.count=1]
    */
   compile(spec) {
     const count = Math.max(1, spec.count ?? 1);
@@ -297,7 +353,6 @@ export class VoidWire extends EventEmitter {
       ? (Buffer.isBuffer(spec.body) ? spec.body : Buffer.from(String(spec.body), 'utf8'))
       : null;
 
-    // flags: END_HEADERS (4) | (END_STREAM (1) if no body)
     const headFrame = Buffer.concat([
       VoidHpack.frameHeader(headerBlock.length, 1, hasBody ? 4 : 5, 1),
       headerBlock
@@ -309,12 +364,7 @@ export class VoidWire extends EventEmitter {
       for (let i = 0; i < count; i++) {
         headFrame.copy(buf, i * unitLen);
       }
-      return {
-        buffer: buf,
-        count,
-        unitLen,
-        dataOffset: -1
-      };
+      return { buffer: buf, count, unitLen, dataOffset: -1 };
     }
 
     const dataOffset = headFrame.length;
@@ -324,25 +374,16 @@ export class VoidWire extends EventEmitter {
       const base = i * unitLen;
       headFrame.copy(buf, base);
       buf.writeUIntBE(bodyBuf.length, base + dataOffset, 3);
-      buf[base + dataOffset + 3] = 0; // DATA
-      buf[base + dataOffset + 4] = 1; // END_STREAM
+      buf[base + dataOffset + 3] = 0;
+      buf[base + dataOffset + 4] = 1;
       bodyBuf.copy(buf, base + dataOffset + 9);
     }
 
-    return {
-      buffer: buf,
-      count,
-      unitLen,
-      dataOffset
-    };
+    return { buffer: buf, count, unitLen, dataOffset };
   }
 
   /**
    * Patches stream IDs in-place and flushes the entire pre-compiled batch in a single `socket.write()`.
-   * Returns `{ minSid, maxSid }` or `null` if socket is not writable.
-   *
-   * @param {ReturnType<VoidWire['compile']>} compiled
-   * @returns {{ minSid: number, maxSid: number } | null}
    */
   fire(compiled) {
     const s = this.socket;
@@ -366,8 +407,21 @@ export class VoidWire extends EventEmitter {
   }
 
   /**
-   * Sends a single dynamic request directly over the TLS socket.
+   * Sends a single request over the raw binary wire and resolves with the full assembled response.
    */
+  send(spec) {
+    const s = this.socket;
+    if (!s || !s.writable) {
+      return Promise.reject(new VoidH2Error('VoidWire is not connected', { code: 'VOID_WIRE_NOT_CONNECTED' }));
+    }
+    const compiled = this.compile({ ...spec, count: 1 });
+    return new Promise((resolve, reject) => {
+      const sid = this._sid;
+      this._pending.set(sid, { resolve, reject, status: 0, chunks: [] });
+      this.fire(compiled);
+    });
+  }
+
   request(spec) {
     const compiled = this.compile({ ...spec, count: 1 });
     return this.fire(compiled);
@@ -387,5 +441,45 @@ export class VoidWire extends EventEmitter {
       this.socket.destroy();
     }
     this.socket = null;
+  }
+}
+
+/**
+ * Multi-socket pool of `VoidWire` connections for parallel round-robin binary dispatch.
+ */
+export class VoidWirePool {
+  /**
+   * @param {ConstructorParameters<typeof VoidWire>[0] & { connections?: number }} options
+   */
+  constructor(options) {
+    const count = Math.max(1, options.connections ?? 4);
+    this.wires = Array.from({ length: count }, () => new VoidWire(options));
+    this._rr = 0;
+  }
+
+  async connect() {
+    await Promise.all(this.wires.map((w) => w.connect()));
+  }
+
+  next() {
+    const w = this.wires[this._rr % this.wires.length];
+    this._rr = (this._rr + 1) >>> 0;
+    return w;
+  }
+
+  compile(spec) {
+    return this.wires[0].compile(spec);
+  }
+
+  fire(compiled) {
+    return this.next().fire(compiled);
+  }
+
+  send(spec) {
+    return this.next().send(spec);
+  }
+
+  close() {
+    for (const w of this.wires) w.close();
   }
 }

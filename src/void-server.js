@@ -416,6 +416,26 @@ export class VoidH2Server extends EventEmitter {
   }
 
   /**
+   * Returns a structured health status for load balancers and Kubernetes probes.
+   */
+  health() {
+    const m = this.metrics();
+    const rssMb = Number((process.memoryUsage().rss / 1048576).toFixed(2));
+    const errorRate = m.totalRequests > 0 ? Number((m.totalErrors / m.totalRequests).toFixed(4)) : 0;
+    const status = errorRate > 0.25 ? 'degraded' : 'healthy';
+    return {
+      status,
+      engine: 'voidh2',
+      uptimeSec: Number(process.uptime().toFixed(1)),
+      memoryRssMb: rssMb,
+      activeSessions: m.activeSessions,
+      activeStreams: m.activeStreams,
+      errorRate,
+      latency: m.latency
+    };
+  }
+
+  /**
    * Starts listening on the given port and host.
    * @param {number} [port=0]
    * @param {string} [host='127.0.0.1']
