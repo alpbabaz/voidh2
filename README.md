@@ -1,6 +1,6 @@
 # voidh2
 
-**Advanced, zero-dependency Node.js multiplexed networking engine by [voidsociety](https://github.com/v0idsociety) (created by `alp`).**
+**Advanced, zero-dependency Node.js multiplexed networking engine by [voidsociety](https://github.com/v0idsociety).**
 
 `voidh2` is a standalone, production-grade Node.js networking library designed for modern multiplexed services, combining an advanced server, pre-compiled router, hardware-aware TLS engine, protocol shield, in-memory cache, adaptive flow-control tuner, multi-core cluster orchestrator, and resilient connection pool in a single zero-dependency package.
 
@@ -98,4 +98,4 @@ await client.close();
 
 ## License
 
-MIT © 2026 [alp (voidsociety)](https://github.com/v0idsociety)
+MIT © 2026 [voidsociety](https://github.com/v0idsociety)

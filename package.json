@@ -90,7 +90,7 @@
     "streaming",
     "zero-dependency"
   ],
-  "author": "alp <voidsociety>",
+  "author": "voidsociety",
   "license": "MIT",
   "engines": {
     "node": ">=18.0.0"

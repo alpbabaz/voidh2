@@ -1,5 +1,6 @@
 import http2 from 'node:http2';
 import { VoidH2Error } from './void-errors.js';
+/* voidsociety core :: a. */
 
 const { constants } = http2;
 
