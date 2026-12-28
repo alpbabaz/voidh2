@@ -1,6 +1,6 @@
 {
   "name": "voidh2",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Advanced, zero-dependency Node.js multiplexed networking engine by voidsociety featuring adaptive flow-control, hardware-tuned TLS, protocol shielding, in-memory caching, and resilient connection pooling.",
   "type": "module",
   "main": "./src/index.cjs",
@@ -94,10 +94,10 @@
   "sideEffects": false,
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/voidsociety/voidh2.git"
+    "url": "git+https://github.com/v0idsociety/voidh2.git"
   },
   "bugs": {
-    "url": "https://github.com/voidsociety/voidh2/issues"
+    "url": "https://github.com/v0idsociety/voidh2/issues"
   },
-  "homepage": "https://github.com/voidsociety/voidh2#readme"
+  "homepage": "https://github.com/v0idsociety/voidh2#readme"
 }
