@@ -1,37 +1,15 @@
-import http2 from 'node:http2';
+import { H2Constants as constants, VoidConstants, sensitiveHeaders } from './void-constants.js';
+import { decodeSettingsPayload, encodeSettingsPayload } from './void-h2.js';
 import { VoidH2Error } from './void-errors.js';
-/* voidsociety core :: a. */
-
-const { constants } = http2;
 
 const UINT32_MAX = 0xffffffff;
 const MIN_FRAME_SIZE = constants.MIN_MAX_FRAME_SIZE ?? 16384;
 const MAX_FRAME_SIZE = constants.MAX_MAX_FRAME_SIZE ?? 16777215;
 const MAX_WINDOW_SIZE = constants.MAX_INITIAL_WINDOW_SIZE ?? 2147483647;
 
-/**
- * Re-exported Node.js HTTP/2 constants (RFC 9113, HPACK, nghttp2, standard headers).
- */
 export const H2Constants = constants;
-export const VoidConstants = Object.freeze({
-  ...constants,
-  VOID_CODE_OK: constants.NGHTTP2_NO_ERROR,
-  VOID_CODE_PROTOCOL_ERROR: constants.NGHTTP2_PROTOCOL_ERROR,
-  VOID_CODE_INTERNAL_ERROR: constants.NGHTTP2_INTERNAL_ERROR,
-  VOID_CODE_FLOW_CONTROL: constants.NGHTTP2_FLOW_CONTROL_ERROR,
-  VOID_CODE_TIMEOUT: constants.NGHTTP2_SETTINGS_TIMEOUT,
-  VOID_CODE_STREAM_CLOSED: constants.NGHTTP2_STREAM_CLOSED,
-  VOID_CODE_FRAME_SIZE: constants.NGHTTP2_FRAME_SIZE_ERROR,
-  VOID_CODE_REFUSED: constants.NGHTTP2_REFUSED_STREAM,
-  VOID_CODE_CANCEL: constants.NGHTTP2_CANCEL,
-  VOID_CODE_COMPRESSION: constants.NGHTTP2_COMPRESSION_ERROR,
-  VOID_CODE_ENHANCE_CALM: constants.NGHTTP2_ENHANCE_YOUR_CALM,
-  VOID_CODE_INADEQUATE_SECURITY: constants.NGHTTP2_INADEQUATE_SECURITY
-});
+export { VoidConstants, sensitiveHeaders };
 
-/**
- * Padding strategies supported by voidh2 HTTP/2 sessions.
- */
 export const PaddingStrategy = Object.freeze({
   NONE: constants.PADDING_STRATEGY_NONE,
   ALIGNED: constants.PADDING_STRATEGY_ALIGNED,
@@ -139,27 +117,102 @@ const PRESET_STREAM = Object.freeze({
   })
 });
 
-/**
- * voidsociety curated HTTP/2 configuration profiles.
- */
+const PRESET_CHROME = Object.freeze({
+  settings: Object.freeze({
+    headerTableSize: 65536,
+    enablePush: false,
+    initialWindowSize: 6291456,
+    maxHeaderListSize: 262144
+  }),
+  session: Object.freeze({
+    maxDeflateDynamicTableSize: 65536,
+    maxSessionMemory: 64,
+    connectionWindowSize: 15728640,
+    paddingStrategy: constants.PADDING_STRATEGY_NONE,
+    maxSessionInvalidFrames: 1000,
+    maxSessionRejectedStreams: 100
+  })
+});
+
+const PRESET_FASTEST = Object.freeze({
+  settings: Object.freeze({
+    headerTableSize: 65536,
+    enablePush: false,
+    initialWindowSize: 8 * 1024 * 1024,
+    maxFrameSize: 131072,
+    maxConcurrentStreams: 4096,
+    maxHeaderListSize: 262144,
+    enableConnectProtocol: false
+  }),
+  session: Object.freeze({
+    maxDeflateDynamicTableSize: 65536,
+    maxSessionMemory: 128,
+    maxReservedRemoteStreams: 512,
+    connectionWindowSize: 32 * 1024 * 1024,
+    paddingStrategy: constants.PADDING_STRATEGY_NONE,
+    maxSessionInvalidFrames: 10000,
+    maxSessionRejectedStreams: 1000
+  })
+});
+
 export const VoidPresets = Object.freeze({
   default: PRESET_STANDARD,
   fast: PRESET_HYPER,
+  fastest: PRESET_FASTEST,
   lowlatency: PRESET_ZERO_LATENCY,
   strict: PRESET_FORTRESS,
   stream: PRESET_STREAM,
-  // Legacy / compatibility aliases
+  chrome: PRESET_CHROME,
+  browser: PRESET_CHROME,
+
   voidStandard: PRESET_STANDARD,
   voidHyper: PRESET_HYPER,
+  voidFastest: PRESET_FASTEST,
   voidZeroLatency: PRESET_ZERO_LATENCY,
   voidFortress: PRESET_FORTRESS,
   voidStream: PRESET_STREAM,
+  voidBrowser: PRESET_CHROME,
   standard: PRESET_STANDARD,
   highThroughput: PRESET_HYPER,
   lowLatency: PRESET_ZERO_LATENCY,
   hardened: PRESET_FORTRESS,
   streaming: PRESET_STREAM
 });
+
+export const config = {
+  _fastestDefault: false,
+  get isFastest() {
+    return this._fastestDefault;
+  },
+  fastest(targetOrOverrides) {
+    if (typeof targetOrOverrides === 'boolean') {
+      this._fastestDefault = targetOrOverrides;
+      return this;
+    }
+    if (targetOrOverrides && typeof targetOrOverrides === 'object' && typeof targetOrOverrides.enableFastest === 'function') {
+      return targetOrOverrides.enableFastest();
+    }
+    return {
+      preset: 'fastest',
+      fastest: true,
+      cipherProfile: 'fastmode',
+      loadBalance: 'leastLoaded',
+      maxConnections: 1,
+      connections: 1,
+      pingInterval: 0,
+      pingIntervalMs: 0,
+      timeout: 0,
+      retries: 0,
+      requestTimeout: 0,
+      idleTimeout: 0,
+      shield: false,
+      telemetry: false,
+      poweredBy: false,
+      compression: { enabled: false },
+      ...(targetOrOverrides && typeof targetOrOverrides === 'object' ? targetOrOverrides : {})
+    };
+  }
+};
 
 export const H2Presets = VoidPresets;
 
@@ -189,13 +242,6 @@ function assertBoolean(name, value) {
   }
 }
 
-/**
- * Validates an HTTP/2 SETTINGS object against RFC 9113 and Node.js nghttp2 bounds.
- * Throws a VoidH2Error if any setting is out of range or has an invalid type.
- *
- * @param {import('../types/index.js').H2Settings} [settings={}]
- * @returns {import('../types/index.js').H2Settings} Validated shallow copy of settings.
- */
 export function validateSettings(settings = {}) {
   if (settings === null || typeof settings !== 'object' || Array.isArray(settings)) {
     throw new VoidH2Error('HTTP/2 settings must be a plain object', {
@@ -245,12 +291,6 @@ export function validateSettings(settings = {}) {
   return out;
 }
 
-/**
- * Validates Node.js HTTP/2 session tuning options.
- *
- * @param {import('../types/index.js').H2SessionOptions} [sessionOptions={}]
- * @returns {import('../types/index.js').H2SessionOptions}
- */
 export function validateSessionOptions(sessionOptions = {}) {
   if (sessionOptions === null || typeof sessionOptions !== 'object' || Array.isArray(sessionOptions)) {
     throw new VoidH2Error('HTTP/2 session options must be a plain object', {
@@ -268,7 +308,8 @@ export function validateSessionOptions(sessionOptions = {}) {
     ['peerMaxConcurrentStreams', 0, UINT32_MAX],
     ['maxSessionInvalidFrames', 0, UINT32_MAX],
     ['maxSessionRejectedStreams', 0, UINT32_MAX],
-    ['unknownProtocolTimeout', 0, UINT32_MAX]
+    ['unknownProtocolTimeout', 0, UINT32_MAX],
+    ['connectionWindowSize', 65535, MAX_WINDOW_SIZE]
   ];
 
   for (const [key, min, max] of intFields) {
@@ -311,14 +352,6 @@ export function validateSessionOptions(sessionOptions = {}) {
   return out;
 }
 
-/**
- * Resolves a preset name (or custom config) and merges overrides cleanly.
- *
- * @param {'standard'|'highThroughput'|'lowLatency'|'hardened'|'streaming'} [preset='standard']
- * @param {import('../types/index.js').H2Settings} [settingsOverrides={}]
- * @param {import('../types/index.js').H2SessionOptions} [sessionOverrides={}]
- * @returns {{ settings: import('../types/index.js').H2Settings, session: import('../types/index.js').H2SessionOptions }}
- */
 export function resolveH2Config(preset = 'standard', settingsOverrides = {}, sessionOverrides = {}) {
   const base = H2Presets[preset];
   if (!base) {
@@ -333,47 +366,40 @@ export function resolveH2Config(preset = 'standard', settingsOverrides = {}, ses
   return { settings, session };
 }
 
-/**
- * Merges multiple HTTP/2 settings objects and validates the result.
- * @param {...import('../types/index.js').H2Settings} layers
- */
 export function mergeSettings(...layers) {
   const merged = Object.assign({}, ...layers.filter(Boolean));
   return validateSettings(merged);
 }
 
-/**
- * Returns Node.js default HTTP/2 settings as a standard object.
- */
 export function getDefaultSettings() {
-  return { ...http2.getDefaultSettings() };
+  return {
+    headerTableSize: constants.DEFAULT_SETTINGS_HEADER_TABLE_SIZE,
+    enablePush: true,
+    initialWindowSize: constants.DEFAULT_SETTINGS_INITIAL_WINDOW_SIZE,
+    maxFrameSize: constants.DEFAULT_SETTINGS_MAX_FRAME_SIZE,
+    maxConcurrentStreams: constants.DEFAULT_SETTINGS_MAX_CONCURRENT_STREAMS,
+    maxHeaderListSize: constants.DEFAULT_SETTINGS_MAX_HEADER_LIST_SIZE,
+    enableConnectProtocol: false
+  };
 }
 
-/**
- * Packs an HTTP/2 settings object into a binary Buffer for `HTTP2-Settings` header (h2c upgrade).
- * @param {import('../types/index.js').H2Settings} settings
- * @returns {Buffer}
- */
 export function packSettings(settings) {
-  return http2.getPackedSettings(validateSettings(settings));
+  return encodeSettingsPayload(validateSettings(settings));
 }
 
-/**
- * Unpacks a binary `HTTP2-Settings` Buffer back into a settings object.
- * @param {Buffer} buffer
- * @returns {import('../types/index.js').H2Settings}
- */
 export function unpackSettings(buffer) {
   if (!Buffer.isBuffer(buffer)) {
     throw new VoidH2Error('unpackSettings requires a Buffer', { code: 'INVALID_ARGUMENT' });
   }
-  return { ...http2.getUnpackedSettings(buffer) };
+  if (buffer.length % 6 !== 0) {
+    throw new VoidH2Error('Invalid packed HTTP/2 settings buffer length', {
+      code: 'INVALID_H2_SETTING',
+      http2Code: constants.NGHTTP2_FRAME_SIZE_ERROR
+    });
+  }
+  return { ...getDefaultSettings(), ...decodeSettingsPayload(buffer) };
 }
 
-/**
- * Returns human-readable descriptions of all RFC 9113 HTTP/2 settings and their current values.
- * @param {import('../types/index.js').H2Settings} [settings]
- */
 export function describeSettings(settings = getDefaultSettings()) {
   const s = validateSettings(settings);
   return {
@@ -415,13 +441,11 @@ export function describeSettings(settings = getDefaultSettings()) {
   };
 }
 
-/**
- * Unified voidsociety settings & configuration toolkit.
- */
 export const VoidSettings = Object.freeze({
   Presets: VoidPresets,
   Padding: VoidPaddingStrategy,
   Constants: VoidConstants,
+  config,
   validate: validateSettings,
   validateSession: validateSessionOptions,
   resolve: resolveH2Config,

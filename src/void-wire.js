@@ -1,223 +1,56 @@
 import tls from 'node:tls';
 import { EventEmitter } from 'node:events';
+import { config } from './void-core.js';
 import { VOID_CIPHER_PROFILES, resolveVoidCiphers } from './void-tls.js';
 import { VoidH2Error } from './void-errors.js';
+import { HpackDecoder, VoidHpack, VoidHpackTemplate } from './void-hpack.js';
+import { decompressBuffer } from './void-codec.js';
 
-const H2_PREFACE = Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n', 'ascii');
+export { VoidHpack };
+
 const H2_SETTINGS_ACK = Buffer.from([0, 0, 0, 4, 1, 0, 0, 0, 0]);
 const H2_PING_FRAME = Buffer.from([0, 0, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
 const EMPTY_BUF = Buffer.alloc(0);
+const WIRE_TX_SLAB_SIZE = 512 * 1024;
+const WIRE_HDR_RING_SIZE = 4096 * 18;
 
-const H2_STATUS_TABLE = {
-  0x88: 200,
-  0x89: 204,
-  0x8a: 206,
-  0x8b: 304,
-  0x8c: 400,
-  0x8d: 404,
-  0x8e: 500
-};
-
-// RFC 7541 Static Table indices for common request headers
-const HPACK_STATIC_INDEX = Object.freeze({
-  'accept-charset': 15,
-  'accept-encoding': 16,
-  'accept-language': 17,
-  accept: 19,
-  authorization: 23,
-  'cache-control': 24,
-  'content-length': 28,
-  'content-type': 31,
-  cookie: 32,
-  host: 38,
-  'if-none-match': 41,
-  origin: 45,
-  referer: 51,
-  'user-agent': 58
-});
-
-function decodeHuffmanDigits(buf) {
-  let bitBuf = 0;
-  let bitLen = 0;
-  let out = '';
-
-  for (let i = 0; i < buf.length; i++) {
-    bitBuf = (bitBuf << 8) | buf[i];
-    bitLen += 8;
-
-    while (bitLen >= 5) {
-      const top5 = (bitBuf >>> (bitLen - 5)) & 0x1f;
-      if (top5 <= 2) {
-        out += String(top5);
-        bitLen -= 5;
-      } else if (bitLen >= 6) {
-        const top6 = (bitBuf >>> (bitLen - 6)) & 0x3f;
-        if (top6 >= 0x18 && top6 <= 0x1e) {
-          out += String(top6 - 0x18 + 3);
-          bitLen -= 6;
-        } else {
-          // EOS padding (all 1s)
-          bitLen = 0;
-          break;
-        }
-      } else {
-        break;
-      }
-      bitBuf &= (1 << bitLen) - 1;
-    }
+function extractHeaderBlock(payload, flags) {
+  let start = 0;
+  let end = payload.length;
+  if (flags & 0x08) {
+    if (payload.length < 1) return EMPTY_BUF;
+    start += 1;
+    end -= payload[0];
   }
-  const code = Number.parseInt(out, 10);
-  return out.length === 3 && !Number.isNaN(code) ? code : 0;
+  if (flags & 0x20) {
+    start += 5;
+  }
+  if (start >= end) return EMPTY_BUF;
+  return payload.subarray(start, end);
 }
 
-/**
- * Minimal zero-dependency HPACK & HTTP/2 binary frame encoder/decoder.
- */
-export const VoidHpack = Object.freeze({
-  encodeInt(prefix, tag, n) {
-    const max = (1 << prefix) - 1;
-    if (n < max) return Buffer.from([tag | n]);
-    const out = [tag | max];
-    for (n -= max; n >= 128; n >>>= 7) out.push((n & 127) | 128);
-    out.push(n);
-    return Buffer.from(out);
-  },
-
-  encodeStr(str) {
-    const b = Buffer.isBuffer(str) ? str : Buffer.from(String(str), 'utf8');
-    return Buffer.concat([VoidHpack.encodeInt(7, 0, b.length), b]);
-  },
-
-  encodeLiteral(nameOrIndex, value, indexed = false) {
-    const prefix = typeof nameOrIndex === 'number'
-      ? VoidHpack.encodeInt(indexed ? 6 : 4, indexed ? 0x40 : 0x00, nameOrIndex)
-      : Buffer.concat([Buffer.from([indexed ? 0x40 : 0x00]), VoidHpack.encodeStr(nameOrIndex)]);
-    return Buffer.concat([prefix, VoidHpack.encodeStr(value)]);
-  },
-
-  frameHeader(length, type, flags, sid) {
-    const h = Buffer.allocUnsafe(9);
-    h.writeUIntBE(length, 0, 3);
-    h[3] = type;
-    h[4] = flags;
-    h.writeUInt32BE(sid >>> 0, 5);
-    return h;
-  },
-
-  buildWindowUpdate(sid, increment) {
-    const f = Buffer.allocUnsafe(13);
-    f.writeUIntBE(4, 0, 3);
-    f[3] = 8; // WINDOW_UPDATE
-    f[4] = 0;
-    f.writeUInt32BE(sid >>> 0, 5);
-    f.writeUInt32BE(increment & 0x7fffffff, 9);
-    return f;
-  },
-
-  buildPreface(settingsPairs = [[1, 65536], [2, 0], [3, 4294967295], [4, 2147483647], [5, 16777215], [6, 262144]]) {
-    const s = Buffer.allocUnsafe(9 + settingsPairs.length * 6);
-    s.writeUIntBE(settingsPairs.length * 6, 0, 3);
-    s[3] = 4;
-    s[4] = 0;
-    s.writeUInt32BE(0, 5);
-    for (let i = 0; i < settingsPairs.length; i++) {
-      const [k, v] = settingsPairs[i];
-      s.writeUInt16BE(k, 9 + i * 6);
-      s.writeUInt32BE(v >>> 0, 11 + i * 6);
-    }
-    return Buffer.concat([H2_PREFACE, s]);
-  },
-
-  decodeStatus(payload, flags) {
-    let p = (flags & 0x08 ? 1 : 0) + (flags & 0x20 ? 5 : 0);
-    while (p < payload.length && (payload[p] & 0xe0) === 0x20) {
-      if ((payload[p++] & 0x1f) === 0x1f) {
-        while (p < payload.length && (payload[p++] & 0x80)) {}
-      }
-    }
-    const b0 = payload[p];
-    if (H2_STATUS_TABLE[b0] !== undefined) return H2_STATUS_TABLE[b0];
-    // Literal :status (index 8) with 4-bit/6-bit prefix
-    if (p + 1 < payload.length && (b0 === 0x48 || b0 === 0x08 || b0 === 0x18)) {
-      const lenByte = payload[p + 1];
-      const isHuffman = (lenByte & 0x80) !== 0;
-      const strLen = lenByte & 0x7f;
-      if (p + 2 + strLen <= payload.length) {
-        const slice = payload.subarray(p + 2, p + 2 + strLen);
-        if (isHuffman) {
-          return decodeHuffmanDigits(slice);
-        }
-        const code = Number.parseInt(slice.toString('ascii'), 10);
-        return Number.isNaN(code) ? 0 : code;
-      }
-    }
-    return 0;
-  },
-
-  /**
-   * Encodes a request header block (`:method`, `:path`, `:scheme`, `:authority`, custom headers).
-   * Uses RFC 7541 static table indices for common headers to minimize frame size.
-   */
-  encodeHeaders({ method = 'GET', path = '/', scheme = 'https', authority = '', headers = {} }) {
-    const parts = [];
-    parts.push(Buffer.from([scheme === 'http' ? 0x86 : 0x87]));
-    if (method === 'GET') parts.push(Buffer.from([0x82]));
-    else if (method === 'POST') parts.push(Buffer.from([0x83]));
-    else parts.push(VoidHpack.encodeLiteral(2, method, false));
-
-    if (path === '/') parts.push(Buffer.from([0x84]));
-    else parts.push(VoidHpack.encodeLiteral(4, path, false));
-
-    if (authority) {
-      parts.push(VoidHpack.encodeLiteral(1, authority, true));
-    }
-
-    for (const [k, v] of Object.entries(headers)) {
-      if (v === undefined || v === null) continue;
-      const lower = k.toLowerCase();
-      const idx = HPACK_STATIC_INDEX[lower];
-      parts.push(VoidHpack.encodeLiteral(idx ?? lower, String(v), true));
-    }
-    return Buffer.concat(parts);
-  }
-});
-
-/**
- * Direct binary HTTP/2 wire client over raw `node:tls` (bypasses `nghttp2` completely).
- * Supports both pre-compiled zero-allocation `fire()` bursts and Promise-based `send()`,
- * automatic `WINDOW_UPDATE` flow control, TLS session resumption, and `setNoDelay(true)`.
- */
 export class VoidWire extends EventEmitter {
-  /**
-   * @param {object} options
-   * @param {string} options.host - IP or hostname to connect to.
-   * @param {number} [options.port=443]
-   * @param {string} [options.servername] - TLS SNI hostname (defaults to `host`).
-   * @param {'fastmode'|'strict'|'chacha'|'compat'} [options.cipherProfile='fastmode']
-   * @param {string|string[]} [options.ciphers] - Optional `VOID_*` or OpenSSL cipher list.
-   * @param {boolean} [options.rejectUnauthorized=true]
-   * @param {boolean} [options.noDelay=true]
-   * @param {number} [options.keepAliveMs=3000]
-   * @param {number} [options.pingIntervalMs=0]
-   * @param {number} [options.reconnectDelayMs=50]
-   * @param {Array<[number, number]>} [options.settingsPairs]
-   */
   constructor(options) {
     super();
+    const isFastest = Boolean(options.fastest || options.preset === 'fastest' || config._fastestDefault);
+    this._fastest = isFastest;
     this.host = options.host;
     this.port = options.port ?? 443;
     this.servername = options.servername ?? options.host;
-    const profile = VOID_CIPHER_PROFILES[options.cipherProfile ?? 'fastmode'] ?? VOID_CIPHER_PROFILES.fastmode;
+    const profileName = options.cipherProfile ?? (isFastest ? 'fastmode' : 'chrome');
+    const profile = VOID_CIPHER_PROFILES[profileName] ?? VOID_CIPHER_PROFILES.chrome;
 
     this._tlsOptions = {
       host: this.host,
       port: this.port,
       servername: this.servername,
-      ALPNProtocols: ['h2'],
-      minVersion: profile.minVersion,
-      ...(profile.maxVersion ? { maxVersion: profile.maxVersion } : {}),
+      ALPNProtocols: options.ALPNProtocols ?? profile.ALPNProtocols ?? ['h2'],
+      minVersion: options.minVersion ?? profile.minVersion,
+      ...(options.maxVersion ?? profile.maxVersion ? { maxVersion: options.maxVersion ?? profile.maxVersion } : {}),
       ciphers: options.ciphers ? resolveVoidCiphers(options.ciphers) : profile.ciphers(),
-      ecdhCurve: options.ecdhCurve ?? 'X25519',
+      ecdhCurve: options.ecdhCurve ?? profile.ecdhCurve ?? 'auto',
+      ...(options.sigalgs ? { sigalgs: options.sigalgs } : {}),
+      ...(options.sessionTimeout !== undefined ? { sessionTimeout: options.sessionTimeout } : { sessionTimeout: profile.sessionTimeout }),
       rejectUnauthorized: options.rejectUnauthorized ?? true
     };
 
@@ -225,7 +58,19 @@ export class VoidWire extends EventEmitter {
     this.keepAliveMs = options.keepAliveMs ?? 3000;
     this.pingIntervalMs = options.pingIntervalMs ?? 0;
     this.reconnectDelayMs = options.reconnectDelayMs ?? 50;
-    this._initBuffer = VoidHpack.buildPreface(options.settingsPairs);
+    this._settingsPairs = options.settingsPairs ?? (isFastest
+      ? [[1, 65536], [2, 0], [3, 4096], [4, 8388608], [5, 131072], [6, 262144]]
+      : [[1, 65536], [2, 0], [4, 6291456], [6, 262144]]);
+    this._connectionWindowIncrement = options.connectionWindowIncrement ?? (isFastest ? 33488897 : 15663105);
+    this._connWindowTarget = 65535 + this._connectionWindowIncrement;
+    this._connConsumed = 0;
+    this._initBuffer = VoidHpack.buildPreface(this._settingsPairs);
+
+    const headerTableLimit = this._settingsPairs.find(([k]) => k === 1)?.[1] ?? 65536;
+    const headerListLimit = this._settingsPairs.find(([k]) => k === 6)?.[1] ?? 262144;
+    this._headerTableLimit = headerTableLimit;
+    this._headerListLimit = headerListLimit;
+    this._decoder = new HpackDecoder(headerTableLimit, headerListLimit);
 
     this.socket = null;
     this._savedSession = null;
@@ -234,16 +79,131 @@ export class VoidWire extends EventEmitter {
     this._pingTimer = null;
     this._reconnectTimer = null;
     this._statuses = new Map();
-    /** @type {Map<number, { resolve: Function, reject: Function, status: number, chunks: Buffer[] }>} */
+    this._headersMap = new Map();
     this._pending = new Map();
+    this._txSlab = null;
+    this._txSlabAlt = null;
+    this._txOff = 0;
+    this._hdrRing = Buffer.allocUnsafe(WIRE_HDR_RING_SIZE);
+    this._hdrOff = 0;
+    this._remoteMaxFrameSize = 16384;
+    this._corked = false;
+    this._uncorkScheduled = false;
   }
 
-  /**
-   * Connects the underlying TLS socket, sends HTTP/2 preface + SETTINGS + initial connection WINDOW_UPDATE.
-   * @returns {Promise<void>}
-   */
+  _cork() {
+    const s = this.socket;
+    if (!this._corked && s && s.writable) {
+      this._corked = true;
+      s.cork?.();
+      if (!this._uncorkScheduled) {
+        this._uncorkScheduled = true;
+        queueMicrotask(() => {
+          this._uncorkScheduled = false;
+          if (this._corked) {
+            this._corked = false;
+            if (this.socket === s && !s.destroyed) s.uncork?.();
+          }
+        });
+      }
+    }
+  }
+
+  _allocHdr(size) {
+    if (this._hdrOff + size > WIRE_HDR_RING_SIZE) {
+      this._hdrOff = 0;
+    }
+    const off = this._hdrOff;
+    this._hdrOff = off + size;
+    return this._hdrRing.subarray(off, off + size);
+  }
+
+  enableFastest() {
+    this._fastest = true;
+    this.pingIntervalMs = 0;
+    if (this._pingTimer) {
+      clearInterval(this._pingTimer);
+      this._pingTimer = null;
+    }
+    return this;
+  }
+
+  _allocTx(len) {
+    if (len > WIRE_TX_SLAB_SIZE) {
+      return Buffer.allocUnsafe(len);
+    }
+    if (this._txSlab === null) {
+      this._txSlab = Buffer.allocUnsafe(WIRE_TX_SLAB_SIZE);
+      this._txSlabAlt = Buffer.allocUnsafe(WIRE_TX_SLAB_SIZE);
+      this._txOff = 0;
+    } else if (this._txOff + len > WIRE_TX_SLAB_SIZE) {
+      const tmp = this._txSlab;
+      this._txSlab = this._txSlabAlt;
+      this._txSlabAlt = tmp;
+      this._txOff = 0;
+    }
+    const start = this._txOff;
+    this._txOff = start + len;
+    return this._txSlab.subarray(start, start + len);
+  }
+
+  _decodeHeaderBlock(block, flags) {
+    try {
+      const headers = this._decoder.decode(block);
+      const status = Number(headers[':status'] ?? 0) || 0;
+      return { status, headers };
+    } catch {
+      return { status: VoidHpack.decodeStatus(block, flags), headers: {} };
+    }
+  }
+
+  _handleDecodedHeaders(sid, flags, block) {
+    const { status, headers } = this._decodeHeaderBlock(block, flags);
+    if (status >= 100 && status < 200) return;
+
+    const endStream = Boolean(flags & 1);
+    const pending = this._pending.get(sid);
+    if (pending) {
+      pending.status = status;
+      pending.headers = headers;
+      if (endStream) {
+        this._pending.delete(sid);
+        pending.resolve({
+          sid,
+          status,
+          headers,
+          ok: status >= 200 && status < 300,
+          body: EMPTY_BUF,
+          text: () => '',
+          json: () => null
+        });
+      }
+      if (this.listenerCount('response') > 0) {
+        this.emit('response', { sid, status, headers, body: EMPTY_BUF, endStream });
+      }
+      return;
+    }
+
+    if (!endStream) {
+      this._statuses.set(sid, status);
+      this._headersMap.set(sid, headers);
+    }
+
+    if (endStream) {
+      this._statuses.delete(sid);
+      this._headersMap.delete(sid);
+      if (this.listenerCount('response') > 0) {
+        this.emit('response', { sid, status, headers, body: EMPTY_BUF, endStream: true });
+      }
+    }
+  }
+
   connect() {
     this._closed = false;
+    if (this._reconnectTimer) {
+      clearTimeout(this._reconnectTimer);
+      this._reconnectTimer = null;
+    }
     return new Promise((resolve, reject) => {
       let settled = false;
       const s = tls.connect({
@@ -261,9 +221,11 @@ export class VoidWire extends EventEmitter {
 
       s.once('secureConnect', () => {
         this._sid = 1;
+        this._connConsumed = 0;
+        this._decoder = new HpackDecoder(this._headerTableLimit, this._headerListLimit);
         this.socket = s;
-        // Send Preface + SETTINGS + 16 MiB connection-level WINDOW_UPDATE
-        s.write(Buffer.concat([this._initBuffer, VoidHpack.buildWindowUpdate(0, 16 * 1024 * 1024)]));
+
+        s.write(Buffer.concat([this._initBuffer, VoidHpack.buildWindowUpdate(0, this._connectionWindowIncrement)]));
         if (this.pingIntervalMs > 0 && !this._pingTimer) {
           this._pingTimer = setInterval(() => {
             if (this.socket?.writable) this.socket.write(H2_PING_FRAME);
@@ -276,6 +238,7 @@ export class VoidWire extends EventEmitter {
       });
 
       let rx = EMPTY_BUF;
+      let cont = null;
       s.on('data', (chunk) => {
         rx = rx.length ? Buffer.concat([rx, chunk]) : chunk;
         let off = 0;
@@ -285,8 +248,34 @@ export class VoidWire extends EventEmitter {
           const type = rx[off + 3];
           const flags = rx[off + 4];
           const sid = rx.readUInt32BE(off + 5) & 0x7fffffff;
+          const payload = rx.subarray(off + 9, off + 9 + len);
+
+          if (cont !== null) {
+            if (type === 9 && sid === cont.sid) {
+              cont.chunks.push(Buffer.from(payload));
+              if (flags & 4) {
+                const full = Buffer.concat(cont.chunks);
+                const hSid = cont.sid;
+                const hFlags = cont.flags;
+                cont = null;
+                this._handleDecodedHeaders(hSid, hFlags, full);
+              }
+            } else {
+              cont = null;
+              s.destroy(new VoidH2Error('Expected CONTINUATION frame on wire', { code: 'VOID_PROTOCOL_ERROR', http2Code: 1 }));
+              break;
+            }
+            off += 9 + len;
+            continue;
+          }
 
           if (type === 4 && !(flags & 1)) {
+            for (let soff = 0; soff + 6 <= len; soff += 6) {
+              if (payload.readUInt16BE(soff) === 5) {
+                const v = payload.readUInt32BE(soff + 2);
+                if (v >= 16384 && v <= 16777215) this._remoteMaxFrameSize = v;
+              }
+            }
             s.write(H2_SETTINGS_ACK);
           } else if (type === 6 && !(flags & 1) && len === 8) {
             const ack = Buffer.from(rx.subarray(off, off + 17));
@@ -300,6 +289,7 @@ export class VoidWire extends EventEmitter {
           } else if (type === 3 && len >= 4) {
             const errCode = rx.readUInt32BE(off + 9);
             this._statuses.delete(sid);
+            this._headersMap.delete(sid);
             const pending = this._pending.get(sid);
             if (pending) {
               this._pending.delete(sid);
@@ -308,68 +298,116 @@ export class VoidWire extends EventEmitter {
             this.emit('rst', { sid, errCode });
           } else if (sid > 0) {
             if (type === 1) {
-              const status = VoidHpack.decodeStatus(rx.subarray(off + 9, off + 9 + len), flags);
-              this._statuses.set(sid, status);
-              const pending = this._pending.get(sid);
-              if (pending) pending.status = status;
-
-              if (flags & 1) {
-                this._statuses.delete(sid);
-                if (pending) {
-                  this._pending.delete(sid);
-                  pending.resolve({
-                    sid,
-                    status,
-                    ok: status >= 200 && status < 300,
-                    body: EMPTY_BUF,
-                    text: () => '',
-                    json: () => null
-                  });
-                }
-                this.emit('response', { sid, status, body: EMPTY_BUF, endStream: true });
+              const fragment = extractHeaderBlock(payload, flags);
+              if (!(flags & 4)) {
+                cont = {
+                  sid,
+                  flags,
+                  chunks: [fragment.length > 0 ? Buffer.from(fragment) : EMPTY_BUF]
+                };
+              } else {
+                this._handleDecodedHeaders(sid, flags, fragment);
               }
             } else if (type === 0) {
-              const status = this._statuses.get(sid) ?? 0;
-              const body = len > 0 ? Buffer.from(rx.subarray(off + 9, off + 9 + len)) : EMPTY_BUF;
+              const pending = this._pending.get(sid);
+              const hasRespListener = this.listenerCount('response') > 0;
+              const status = pending ? pending.status : (this._statuses.get(sid) ?? 0);
+              const resHeaders = pending ? pending.headers : (this._headersMap.get(sid) ?? {});
+              let dataSlice = payload;
+              if (flags & 8) {
+                if (len < 1 || payload[0] >= len) {
+                  s.destroy(new VoidH2Error('Invalid padded DATA frame on wire', { code: 'VOID_PROTOCOL_ERROR', http2Code: 1 }));
+                  break;
+                }
+                dataSlice = payload.subarray(1, len - payload[0]);
+              }
+              const body = dataSlice.length > 0 ? dataSlice : EMPTY_BUF;
               const endStream = Boolean(flags & 1);
 
-              // Replenish flow-control window for large streaming payloads
-              if (len > 0 && !endStream && s.writable) {
-                s.write(Buffer.concat([
-                  VoidHpack.buildWindowUpdate(0, len),
-                  VoidHpack.buildWindowUpdate(sid, len)
-                ]));
+              if (len > 0 && s.writable) {
+                this._connConsumed += len;
+                const connThreshold = this._connWindowTarget >> 1;
+                if (this._connConsumed >= connThreshold && !endStream) {
+                  const inc = this._connConsumed;
+                  this._connConsumed = 0;
+                  const wu = this._allocTx(26);
+                  wu.writeUIntBE(4, 0, 3);
+                  wu[3] = 8;
+                  wu[4] = 0;
+                  wu.writeUInt32BE(0, 5);
+                  wu.writeUInt32BE(inc & 0x7fffffff, 9);
+                  wu.writeUIntBE(4, 13, 3);
+                  wu[16] = 8;
+                  wu[17] = 0;
+                  wu.writeUInt32BE(sid >>> 0, 18);
+                  wu.writeUInt32BE(len & 0x7fffffff, 22);
+                  s.write(wu);
+                } else if (this._connConsumed >= connThreshold) {
+                  const inc = this._connConsumed;
+                  this._connConsumed = 0;
+                  const wu = this._allocTx(13);
+                  wu.writeUIntBE(4, 0, 3);
+                  wu[3] = 8;
+                  wu[4] = 0;
+                  wu.writeUInt32BE(0, 5);
+                  wu.writeUInt32BE(inc & 0x7fffffff, 9);
+                  s.write(wu);
+                } else if (!endStream) {
+                  const wu = this._allocTx(13);
+                  wu.writeUIntBE(4, 0, 3);
+                  wu[3] = 8;
+                  wu[4] = 0;
+                  wu.writeUInt32BE(sid >>> 0, 5);
+                  wu.writeUInt32BE(len & 0x7fffffff, 9);
+                  s.write(wu);
+                }
               }
 
-              const pending = this._pending.get(sid);
               if (pending) {
                 if (body.length > 0) pending.chunks.push(body);
                 if (endStream) {
                   this._pending.delete(sid);
-                  const full = pending.chunks.length === 1
+                  const rawFull = pending.chunks.length === 1
                     ? pending.chunks[0]
                     : pending.chunks.length === 0
                       ? EMPTY_BUF
                       : Buffer.concat(pending.chunks);
                   pending.chunks.length = 0;
-                  pending.resolve({
-                    sid,
-                    status: pending.status || status,
-                    ok: (pending.status || status) >= 200 && (pending.status || status) < 300,
-                    body: full,
-                    text: () => full.toString('utf8'),
-                    json: () => (full.length ? JSON.parse(full.toString('utf8')) : null)
-                  });
+
+                  const finalStatus = pending.status || status;
+                  const finalHeaders = pending.headers ?? resHeaders ?? {};
+                  const enc = finalHeaders['content-encoding'];
+                  const finalizePending = (finalBody) => {
+                    pending.resolve({
+                      sid,
+                      status: finalStatus,
+                      headers: finalHeaders,
+                      ok: finalStatus >= 200 && finalStatus < 300,
+                      body: finalBody,
+                      text: () => finalBody.toString('utf8'),
+                      json: () => (finalBody.length ? JSON.parse(finalBody.toString('utf8')) : null)
+                    });
+                  };
+                  if (enc && enc !== 'identity' && rawFull.length > 0) {
+                    decompressBuffer(rawFull, enc).then(finalizePending, pending.reject);
+                  } else {
+                    finalizePending(rawFull);
+                  }
                 }
               }
 
-              if (endStream) this._statuses.delete(sid);
-              this.emit('response', { sid, status, body, endStream });
+              if (endStream && !pending) {
+                this._statuses.delete(sid);
+                this._headersMap.delete(sid);
+              }
+              if (hasRespListener) {
+                this.emit('response', { sid, status, headers: resHeaders ?? {}, body, endStream });
+              }
             }
           }
           off += 9 + len;
         }
-        rx = off < rx.length ? rx.subarray(off) : EMPTY_BUF;
+        rx = off < rx.length ? Buffer.from(rx.subarray(off)) : EMPTY_BUF;
       });
 
       s.on('error', (err) => {
@@ -383,7 +421,10 @@ export class VoidWire extends EventEmitter {
 
       s.on('close', () => {
         if (this.socket === s) this.socket = null;
+        this._corked = false;
+        this._uncorkScheduled = false;
         this._statuses.clear();
+        this._headersMap.clear();
         for (const [sid, p] of this._pending) {
           p.reject(new VoidH2Error(`Wire connection closed before stream ${sid} completed`, { code: 'VOID_WIRE_CLOSED' }));
         }
@@ -399,96 +440,174 @@ export class VoidWire extends EventEmitter {
     });
   }
 
-  /**
-   * Pre-compiles a batch of `count` identical HTTP/2 `HEADERS` (+ optional `DATA`) frames
-   * into a single contiguous Buffer for zero-allocation `fire()`.
-   */
-  compile(spec) {
-    const count = Math.max(1, spec.count ?? 1);
-    const headerBlock = VoidHpack.encodeHeaders({
-      method: spec.method ?? 'GET',
-      path: spec.path ?? '/',
-      scheme: spec.scheme ?? 'https',
-      authority: spec.authority ?? this.servername,
-      headers: spec.headers
+  prepare(spec = {}) {
+    return new VoidHpackTemplate({
+      authority: this.servername,
+      ...spec
     });
-
-    const hasBody = spec.body !== undefined && spec.body !== null;
-    const bodyBuf = hasBody
-      ? (Buffer.isBuffer(spec.body) ? spec.body : Buffer.from(String(spec.body), 'utf8'))
-      : null;
-
-    const headFrame = Buffer.concat([
-      VoidHpack.frameHeader(headerBlock.length, 1, hasBody ? 4 : 5, 1),
-      headerBlock
-    ]);
-
-    if (!hasBody) {
-      const unitLen = headFrame.length;
-      const buf = Buffer.allocUnsafe(unitLen * count);
-      for (let i = 0; i < count; i++) {
-        headFrame.copy(buf, i * unitLen);
-      }
-      return { buffer: buf, count, unitLen, dataOffset: -1 };
-    }
-
-    const dataOffset = headFrame.length;
-    const unitLen = dataOffset + 9 + bodyBuf.length;
-    const buf = Buffer.allocUnsafe(unitLen * count);
-    for (let i = 0; i < count; i++) {
-      const base = i * unitLen;
-      headFrame.copy(buf, base);
-      buf.writeUIntBE(bodyBuf.length, base + dataOffset, 3);
-      buf[base + dataOffset + 3] = 0;
-      buf[base + dataOffset + 4] = 1;
-      bodyBuf.copy(buf, base + dataOffset + 9);
-    }
-
-    return { buffer: buf, count, unitLen, dataOffset };
   }
 
-  /**
-   * Patches stream IDs in-place and flushes the entire pre-compiled batch in a single `socket.write()`.
-   */
+  compile(spec) {
+    if (spec instanceof VoidHpackTemplate) {
+      return spec;
+    }
+    return this.prepare(spec);
+  }
+
   fire(compiled) {
     const s = this.socket;
     if (!s || !s.writable) return null;
 
-    const minSid = this._sid;
-    const { buffer, count, unitLen, dataOffset } = compiled;
+    const count = compiled.count ?? 1;
+    if (this._sid + count * 2 > 0x7ffffffd) {
+      this._sid = 1;
+      s.destroy();
+      return null;
+    }
 
+    const minSid = this._sid;
+    const hpack = compiled.hpackBlock;
+
+    if (hpack !== undefined) {
+      const body = compiled._bodyBuf;
+      const hasBody = body !== null && body !== undefined && body.length > 0;
+      const hLen = hpack.length;
+      const bLen = hasBody ? body.length : 0;
+      const maxFrame = this._remoteMaxFrameSize;
+
+      this._cork();
+      for (let i = 0; i < count; i++) {
+        const sid = this._sid;
+        this._sid += 2;
+
+        if (hLen <= maxFrame) {
+          const hdr = this._allocHdr(hasBody && bLen <= maxFrame ? 18 : 9);
+          hdr[0] = (hLen >>> 16) & 0xff;
+          hdr[1] = (hLen >>> 8) & 0xff;
+          hdr[2] = hLen & 0xff;
+          hdr[3] = 1;
+          hdr[4] = hasBody ? 4 : 5;
+          hdr.writeUInt32BE(sid, 5);
+          s.write(hdr.subarray(0, 9));
+          s.write(hpack);
+
+          if (hasBody) {
+            if (bLen <= maxFrame) {
+              hdr[9] = (bLen >>> 16) & 0xff;
+              hdr[10] = (bLen >>> 8) & 0xff;
+              hdr[11] = bLen & 0xff;
+              hdr[12] = 0;
+              hdr[13] = 1;
+              hdr.writeUInt32BE(sid, 14);
+              s.write(hdr.subarray(9, 18));
+              s.write(body);
+            } else {
+              let boff = 0;
+              while (boff < bLen) {
+                const clen = Math.min(maxFrame, bLen - boff);
+                const dh = this._allocHdr(9);
+                dh[0] = (clen >>> 16) & 0xff;
+                dh[1] = (clen >>> 8) & 0xff;
+                dh[2] = clen & 0xff;
+                dh[3] = 0;
+                dh[4] = boff + clen >= bLen ? 1 : 0;
+                dh.writeUInt32BE(sid, 5);
+                s.write(dh);
+                s.write(body.subarray(boff, boff + clen));
+                boff += clen;
+              }
+            }
+          }
+        } else {
+          let hoff = 0;
+          let first = true;
+          while (hoff < hLen) {
+            const clen = Math.min(maxFrame, hLen - hoff);
+            const isLast = hoff + clen >= hLen;
+            const hh = this._allocHdr(9);
+            hh[0] = (clen >>> 16) & 0xff;
+            hh[1] = (clen >>> 8) & 0xff;
+            hh[2] = clen & 0xff;
+            hh[3] = first ? 1 : 9;
+            hh[4] = (first && !hasBody ? 1 : 0) | (isLast ? 4 : 0);
+            hh.writeUInt32BE(sid, 5);
+            s.write(hh);
+            s.write(hpack.subarray(hoff, hoff + clen));
+            first = false;
+            hoff += clen;
+          }
+          if (hasBody) {
+            let boff = 0;
+            while (boff < bLen) {
+              const clen = Math.min(maxFrame, bLen - boff);
+              const dh = this._allocHdr(9);
+              dh[0] = (clen >>> 16) & 0xff;
+              dh[1] = (clen >>> 8) & 0xff;
+              dh[2] = clen & 0xff;
+              dh[3] = 0;
+              dh[4] = boff + clen >= bLen ? 1 : 0;
+              dh.writeUInt32BE(sid, 5);
+              s.write(dh);
+              s.write(body.subarray(boff, boff + clen));
+              boff += clen;
+            }
+          }
+        }
+      }
+      return { minSid, maxSid: this._sid - 2 };
+    }
+
+    const { buffer, unitLen, dataOffset } = compiled;
+    this._cork();
     for (let i = 0; i < count; i++) {
       const sid = this._sid;
       this._sid += 2;
       const base = i * unitLen;
-      buffer.writeUInt32BE(sid, base + 5);
+      const hdrEnd = dataOffset !== -1 ? dataOffset : base + unitLen;
+      const hPayStart = base + 9;
+      const hh = this._allocHdr(9);
+      hh[0] = buffer[base];
+      hh[1] = buffer[base + 1];
+      hh[2] = buffer[base + 2];
+      hh[3] = buffer[base + 3];
+      hh[4] = buffer[base + 4];
+      hh.writeUInt32BE(sid, 5);
+      s.write(hh);
+      s.write(buffer.subarray(hPayStart, hdrEnd));
       if (dataOffset !== -1) {
-        buffer.writeUInt32BE(sid, base + dataOffset + 5);
+        const dBase = base + dataOffset;
+        const dh = this._allocHdr(9);
+        dh[0] = buffer[dBase];
+        dh[1] = buffer[dBase + 1];
+        dh[2] = buffer[dBase + 2];
+        dh[3] = buffer[dBase + 3];
+        dh[4] = buffer[dBase + 4];
+        dh.writeUInt32BE(sid, 5);
+        s.write(dh);
+        s.write(buffer.subarray(dBase + 9, base + unitLen));
       }
     }
-
-    s.write(buffer);
     return { minSid, maxSid: this._sid - 2 };
   }
 
-  /**
-   * Sends a single request over the raw binary wire and resolves with the full assembled response.
-   */
   send(spec) {
     const s = this.socket;
     if (!s || !s.writable) {
       return Promise.reject(new VoidH2Error('VoidWire is not connected', { code: 'VOID_WIRE_NOT_CONNECTED' }));
     }
-    const compiled = this.compile({ ...spec, count: 1 });
+    const compiled = spec instanceof VoidHpackTemplate ? spec : this.compile({ ...spec, count: 1 });
     return new Promise((resolve, reject) => {
       const sid = this._sid;
-      this._pending.set(sid, { resolve, reject, status: 0, chunks: [] });
-      this.fire(compiled);
+      this._pending.set(sid, { resolve, reject, status: 0, headers: null, chunks: [] });
+      if (!this.fire(compiled)) {
+        this._pending.delete(sid);
+        reject(new VoidH2Error('VoidWire failed to write stream', { code: 'VOID_WIRE_NOT_CONNECTED' }));
+      }
     });
   }
 
   request(spec) {
-    const compiled = this.compile({ ...spec, count: 1 });
+    const compiled = spec instanceof VoidHpackTemplate ? spec : this.compile({ ...spec, count: 1 });
     return this.fire(compiled);
   }
 
@@ -509,17 +628,19 @@ export class VoidWire extends EventEmitter {
   }
 }
 
-/**
- * Multi-socket pool of `VoidWire` connections for parallel round-robin binary dispatch.
- */
 export class VoidWirePool {
-  /**
-   * @param {ConstructorParameters<typeof VoidWire>[0] & { connections?: number }} options
-   */
   constructor(options) {
-    const count = Math.max(1, options.connections ?? 4);
+    const isFastest = Boolean(options.fastest || options.preset === 'fastest' || config._fastestDefault);
+    const count = Math.max(1, options.connections ?? (isFastest ? 1 : 4));
     this.wires = Array.from({ length: count }, () => new VoidWire(options));
     this._rr = 0;
+  }
+
+  enableFastest() {
+    for (let i = 0; i < this.wires.length; i++) {
+      this.wires[i].enableFastest();
+    }
+    return this;
   }
 
   async connect() {

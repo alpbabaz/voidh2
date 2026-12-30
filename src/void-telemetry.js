@@ -1,11 +1,4 @@
-/**
- * voidsociety Real-Time Latency Histogram & Throughput Telemetry.
- * Tracks P50, P95, P99, min, max, and average request latency using a fixed ring buffer.
- */
 export class VoidTelemetry {
-  /**
-   * @param {number} [sampleSize=1024]
-   */
   constructor(sampleSize = 1024) {
     this.sampleSize = sampleSize;
     this._samples = new Float64Array(sampleSize);
@@ -15,10 +8,6 @@ export class VoidTelemetry {
     this._totalCompleted = 0;
   }
 
-  /**
-   * Records a request duration in milliseconds.
-   * @param {number} durationMs
-   */
   record(durationMs) {
     this._samples[this._cursor] = durationMs;
     this._cursor = (this._cursor + 1) % this.sampleSize;
@@ -26,9 +15,6 @@ export class VoidTelemetry {
     this._totalCompleted += 1;
   }
 
-  /**
-   * Computes latency percentiles and throughput snapshot.
-   */
   snapshot() {
     if (this._count === 0) {
       return {

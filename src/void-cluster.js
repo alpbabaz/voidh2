@@ -1,14 +1,7 @@
 import cluster from 'node:cluster';
 import os from 'node:os';
 
-/**
- * Inspects host hardware (CPU cores, architecture, RAM) and computes optimal
- * voidh2 concurrency and memory boundaries without bloating the process.
- */
 export const VoidHardware = Object.freeze({
-  /**
-   * Returns a compact hardware & optimal voidh2 tuning profile.
-   */
   profile() {
     const cores = typeof os.availableParallelism === 'function'
       ? os.availableParallelism()
@@ -16,7 +9,6 @@ export const VoidHardware = Object.freeze({
     const totalMemMb = Math.floor(os.totalmem() / (1024 * 1024));
     const arch = process.arch;
 
-    // Keep per-worker session memory bounded so N workers never exceed ~25% of system RAM
     const perWorkerSessionMemMb = Math.max(8, Math.min(64, Math.floor((totalMemMb * 0.25) / cores)));
 
     return {
@@ -31,33 +23,18 @@ export const VoidHardware = Object.freeze({
   }
 });
 
-/**
- * Zero-bloat multi-core HTTP/2 cluster orchestrator for voidh2.
- * Distributes work across CPU cores with automatic worker recovery and clean shutdown.
- */
 export class VoidCluster {
-  /**
-   * @param {object} [options]
-   * @param {number} [options.workers] - Number of workers (defaults to available CPU cores).
-   * @param {boolean} [options.autoRestart=true] - Respawn crashed workers with backoff.
-   * @param {number} [options.maxRestarts=10] - Max restarts per worker window before halting.
-   */
   constructor(options = {}) {
     const hw = VoidHardware.profile();
     this.workersCount = Math.max(1, options.workers ?? hw.recommendedWorkers);
     this.autoRestart = options.autoRestart ?? true;
     this.maxRestarts = options.maxRestarts ?? 10;
-    this.restartWindowMs = options.restartWindowMs ?? 600_000; // 10 min window
+    this.restartWindowMs = options.restartWindowMs ?? 600_000;
     this._restarts = 0;
     this._windowStart = Date.now();
     this._shuttingDown = false;
   }
 
-  /**
-   * Starts the cluster: primary forks `workersCount` processes; each worker runs `workerFn`.
-   * @param {() => Promise<unknown>|unknown} workerFn
-   * @returns {Promise<{ role: 'primary'|'worker', workers: number }>}
-   */
   async start(workerFn) {
     if (!cluster.isPrimary) {
       await workerFn();
@@ -97,24 +74,11 @@ export class VoidCluster {
     return { role: 'primary', workers: this.workersCount };
   }
 
-  /**
-   * Attaches a central `VoidShield` instance on the primary process so all workers
-   * share a unified rate-limit state over zero-dependency Node.js IPC.
-   * @param {import('./void-shield.js').VoidShield} shield
-   * @returns {this}
-   */
   attachShield(shield) {
     this._sharedShield = shield;
     return this;
   }
 
-  /**
-   * Worker-side helper that queries the primary's shared `VoidShield` over IPC.
-   * Falls back to local execution when running outside a cluster worker.
-   * @param {string} key
-   * @param {import('./void-shield.js').VoidShield} [localFallback]
-   * @returns {Promise<number>}
-   */
   static consumeShared(key, localFallback) {
     if (cluster.isPrimary || typeof process.send !== 'function') {
       return Promise.resolve(localFallback ? localFallback.consume(key) : 1);
@@ -139,10 +103,6 @@ export class VoidCluster {
     });
   }
 
-  /**
-   * Gracefully shuts down all cluster workers without leaving dangling handles.
-   * @param {number} [timeoutMs=5000]
-   */
   async shutdown(timeoutMs = 5000) {
     if (!cluster.isPrimary) return;
     this._shuttingDown = true;

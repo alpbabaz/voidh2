@@ -1,4 +1,32 @@
 export {
+  H2_PREFACE,
+  H2_FRAME,
+  H2_FLAG,
+  sensitiveHeaders
+} from './void-constants.js';
+
+export {
+  HPACK_STATIC_TABLE,
+  HpackEncoder,
+  HpackDecoder,
+  VoidHpackTemplate,
+  prepareHeaders,
+  huffmanEncode,
+  huffmanDecode,
+  encodeHpackInt,
+  decodeHpackInt
+} from './void-hpack.js';
+
+export {
+  VoidH2Stream,
+  VoidH2Session,
+  VoidServerSession,
+  VoidClientSession,
+  encodeSettingsPayload,
+  decodeSettingsPayload
+} from './void-h2.js';
+
+export {
   H2Constants,
   VoidConstants,
   H2Presets,
@@ -6,6 +34,7 @@ export {
   PaddingStrategy,
   VoidPaddingStrategy,
   VoidSettings,
+  config,
   validateSettings,
   validateSessionOptions,
   resolveH2Config,

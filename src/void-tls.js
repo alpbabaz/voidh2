@@ -2,11 +2,6 @@ import crypto from 'node:crypto';
 import os from 'node:os';
 import { VoidH2Error } from './void-errors.js';
 
-/**
- * voidsociety proprietary TLS cipher identifiers mapped to RFC 9113 / OpenSSL AEAD suites.
- * Allows voidh2 users to configure TLS with branded `VOID_*` cipher names while maintaining
- * 100% native OpenSSL / TLS 1.3 wire compatibility.
- */
 export const VOID_CIPHER_MAP = Object.freeze({
   VOID_TLS13_AES128_AEAD: 'TLS_AES_128_GCM_SHA256',
   VOID_TLS13_CHACHA20_AEAD: 'TLS_CHACHA20_POLY1305_SHA256',
@@ -19,9 +14,6 @@ export const VOID_CIPHER_MAP = Object.freeze({
   VOID_TLS12_RSA_AES256_GCM: 'ECDHE-RSA-AES256-GCM-SHA384'
 });
 
-/**
- * Named constants for all voidsociety TLS cipher suites.
- */
 export const VOID_CIPHERS = Object.freeze({
   VOID_TLS13_AES128_AEAD: 'VOID_TLS13_AES128_AEAD',
   VOID_TLS13_CHACHA20_AEAD: 'VOID_TLS13_CHACHA20_AEAD',
@@ -36,13 +28,6 @@ export const VOID_CIPHERS = Object.freeze({
 
 export const VOID_ECDH_CURVES = 'X25519:prime256v1:secp384r1';
 
-/**
- * Resolves an array or colon-separated string of `VOID_*` cipher names into
- * native OpenSSL cipher strings.
- *
- * @param {string|string[]} cipherList
- * @returns {string}
- */
 export function resolveVoidCiphers(cipherList) {
   const items = Array.isArray(cipherList)
     ? cipherList
@@ -51,11 +36,6 @@ export function resolveVoidCiphers(cipherList) {
   return items.map((name) => VOID_CIPHER_MAP[name] ?? name).join(':');
 }
 
-/**
- * Detects whether the host CPU likely supports hardware AES acceleration (AES-NI / ARMv8 Crypto).
- * On x64/arm64 servers with AES-NI, VOID_TLS13_AES128_AEAD outperforms ChaCha20; otherwise ChaCha20 wins.
- * @returns {'aes-first'|'chacha-first'}
- */
 export function detectCpuCipherPriority() {
   const arch = process.arch;
   if (arch === 'x64') return 'aes-first';
@@ -88,9 +68,6 @@ const VOID_TLS12_FAST_ORDER = [
   VOID_CIPHERS.VOID_TLS12_RSA_AES256_GCM
 ];
 
-/**
- * Default voidsociety RFC 9113 compliant cipher suite string.
- */
 export const VOID_DEFAULT_CIPHERS = resolveVoidCiphers([
   ...VOID_TLS13_AES_ORDER,
   ...VOID_TLS12_FAST_ORDER
@@ -147,15 +124,43 @@ const PROFILE_COMPAT = Object.freeze({
   sessionTimeout: 300
 });
 
-/**
- * voidh2 TLS cipher profiles tuned for low handshake & encryption latency.
- */
+const PROFILE_CHROME = Object.freeze({
+  name: 'chrome',
+  minVersion: 'TLSv1.2',
+  maxVersion: 'TLSv1.3',
+  voidCiphers: () => [
+    VOID_CIPHERS.VOID_TLS13_AES128_AEAD,
+    VOID_CIPHERS.VOID_TLS13_AES256_AEAD,
+    VOID_CIPHERS.VOID_TLS13_CHACHA20_AEAD,
+    VOID_CIPHERS.VOID_TLS12_ECDSA_AES128_GCM,
+    VOID_CIPHERS.VOID_TLS12_RSA_AES128_GCM,
+    VOID_CIPHERS.VOID_TLS12_ECDSA_CHACHA20,
+    VOID_CIPHERS.VOID_TLS12_RSA_CHACHA20,
+    VOID_CIPHERS.VOID_TLS12_ECDSA_AES256_GCM,
+    VOID_CIPHERS.VOID_TLS12_RSA_AES256_GCM,
+    'ECDHE-RSA-AES128-SHA',
+    'ECDHE-RSA-AES256-SHA',
+    'AES128-GCM-SHA256',
+    'AES256-GCM-SHA384',
+    'AES128-SHA',
+    'AES256-SHA'
+  ],
+  ciphers() { return resolveVoidCiphers(this.voidCiphers()); },
+  ecdhCurve: 'auto',
+  ALPNProtocols: ['h2'],
+  honorCipherOrder: false,
+  sessionTimeout: 300
+});
+
 export const VOID_CIPHER_PROFILES = Object.freeze({
   fastmode: PROFILE_FASTMODE,
   strict: PROFILE_STRICT,
   chacha: PROFILE_CHACHA,
   compat: PROFILE_COMPAT,
-  // Legacy aliases
+  chrome: PROFILE_CHROME,
+  browser: PROFILE_CHROME,
+  voidBrowser: PROFILE_CHROME,
+
   voidUltraFast: PROFILE_FASTMODE,
   voidQuantumHardened: PROFILE_STRICT,
   voidChaChaEdge: PROFILE_CHACHA,
@@ -166,31 +171,14 @@ export const VOID_CIPHER_PROFILES = Object.freeze({
   compatible: PROFILE_COMPAT
 });
 
-/**
- * Generates a 48-byte TLS Session Ticket key for fast session resumption.
- * @returns {Buffer}
- */
 export function createTicketKeys() {
   return crypto.randomBytes(48);
 }
 
-/**
- * Timing-safe HMAC-SHA256 payload signer for voidh2 authenticated streams & tokens.
- * @param {string|Buffer} data
- * @param {string|Buffer} secret
- * @returns {string}
- */
 export function signPayload(data, secret) {
   return crypto.createHmac('sha256', secret).update(data).digest('base64url');
 }
 
-/**
- * Timing-safe HMAC-SHA256 payload verifier.
- * @param {string|Buffer} data
- * @param {string} signature
- * @param {string|Buffer} secret
- * @returns {boolean}
- */
 export function verifyPayload(data, signature, secret) {
   if (typeof signature !== 'string' || !signature.length) return false;
   const expected = Buffer.from(signPayload(data, secret), 'utf8');
@@ -199,14 +187,6 @@ export function verifyPayload(data, signature, secret) {
   return crypto.timingSafeEqual(expected, actual);
 }
 
-/**
- * Builds voidsociety-tuned Node.js TLS options for an HTTP/2 server.
- * Accepts either `VOID_*` cipher names or standard cipher strings.
- *
- * @param {object} [tlsOptions={}]
- * @param {boolean} [allowHTTP1=false]
- * @returns {object}
- */
 export function buildServerTlsOptions(tlsOptions = {}, allowHTTP1 = false) {
   if (!tlsOptions || (!tlsOptions.key && !tlsOptions.pfx && !tlsOptions.SNICallback)) {
     throw new VoidH2Error(
@@ -239,8 +219,6 @@ export function buildServerTlsOptions(tlsOptions = {}, allowHTTP1 = false) {
   };
 }
 
-// --- Minimal pure-JS ASN.1 DER encoder for zero-dependency self-signed ECDSA P-256 certificates ---
-
 function derLength(len) {
   if (len < 0x80) return Buffer.from([len]);
   const bytes = [];
@@ -269,7 +247,7 @@ function derInt(bufOrNum) {
   let buf = typeof bufOrNum === 'number'
     ? Buffer.from((bufOrNum.toString(16).length % 2 ? '0' : '') + bufOrNum.toString(16), 'hex')
     : Buffer.from(bufOrNum);
-  // Strip redundant leading 0x00 bytes per ASN.1 DER minimal integer encoding
+
   let start = 0;
   while (start < buf.length - 1 && buf[start] === 0x00 && (buf[start + 1] & 0x80) === 0) {
     start++;
@@ -340,16 +318,6 @@ function buildSanExtension(hosts) {
   ]);
 }
 
-/**
- * Generates an in-memory self-signed ECDSA P-256 TLS certificate and private key
- * in pure Node.js (no OpenSSL binary required).
- *
- * @param {object} [options]
- * @param {string} [options.commonName='voidsociety.local']
- * @param {string[]} [options.altNames=['localhost', '127.0.0.1']]
- * @param {number} [options.days=365]
- * @returns {{ key: string, cert: string }}
- */
 export function createSelfSignedCert(options = {}) {
   const commonName = options.commonName ?? 'voidsociety.local';
   const altNames = options.altNames ?? ['localhost', '127.0.0.1'];
@@ -398,9 +366,6 @@ export function createSelfSignedCert(options = {}) {
   return { key, cert };
 }
 
-/**
- * Unified voidsociety TLS toolkit namespace.
- */
 export const VoidTLS = Object.freeze({
   CIPHERS: VOID_CIPHERS,
   CIPHER_MAP: VOID_CIPHER_MAP,

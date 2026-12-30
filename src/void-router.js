@@ -1,6 +1,6 @@
-import http2 from 'node:http2';
 import fs from 'node:fs';
 import path from 'node:path';
+import { H2Constants as constants, sensitiveHeaders } from './void-constants.js';
 import { HttpError } from './void-errors.js';
 import { compressBuffer, isCompressibleType, negotiateEncoding } from './void-codec.js';
 
@@ -26,8 +26,6 @@ const VOID_MIME_TYPES = Object.freeze({
   '.webm': 'video/webm'
 });
 
-const { constants, sensitiveHeaders } = http2;
-
 const PSEUDO_HEADERS = new Set([
   constants.HTTP2_HEADER_STATUS,
   constants.HTTP2_HEADER_METHOD,
@@ -37,10 +35,6 @@ const PSEUDO_HEADERS = new Set([
   constants.HTTP2_HEADER_PROTOCOL
 ]);
 
-/**
- * Compiles a route pattern like `/users/:id/files/*path` into a RegExp and parameter names.
- * @param {string} pattern
- */
 function compilePattern(pattern) {
   const normalized = pattern === '/' ? '/' : pattern.replace(/\/+$/, '') || '/';
   if (!normalized.includes(':') && !normalized.includes('*')) {
@@ -89,20 +83,7 @@ const STATIC_TEXT_200_PLAIN = Object.freeze({
   'content-type': 'text/plain; charset=utf-8'
 });
 
-/**
- * Request/response context passed to voidh2 route handlers and middleware.
- */
 export class H2Context {
-  /**
-   * @param {object} opts
-   * @param {import('node:http2').ServerHttp2Stream} opts.stream
-   * @param {import('node:http2').IncomingHttpHeaders} opts.headers
-   * @param {object} [opts.compression]
-   * @param {number} [opts.maxBodySize]
-   * @param {boolean} [opts.poweredBy]
-   * @param {(bytes: number) => void} [opts.onBytesOut]
-   * @param {(bytes: number) => void} [opts.onBytesIn]
-   */
   constructor(opts) {
     this.stream = opts.stream;
     this.session = opts.stream.session;
@@ -137,19 +118,16 @@ export class H2Context {
     return this.headers[constants.HTTP2_HEADER_SCHEME] ?? 'https';
   }
 
-  /** @returns {Record<string, string>} */
   get params() {
     if (this._params === null) this._params = {};
     return this._params;
   }
 
-  /** @returns {Record<string, unknown>} */
   get state() {
     if (this._state === null) this._state = {};
     return this._state;
   }
 
-  /** @returns {URLSearchParams} */
   get query() {
     if (this._query === null) {
       this._query = new URLSearchParams(this._rawQuery);
@@ -157,20 +135,10 @@ export class H2Context {
     return this._query;
   }
 
-  /**
-   * Returns a request header value (case-insensitive).
-   * @param {string} name
-   */
   get(name) {
     return this.headers[name.toLowerCase()];
   }
 
-  /**
-   * Sets a response header.
-   * @param {string} name
-   * @param {string|number|string[]} value
-   * @returns {this}
-   */
   set(name, value) {
     const key = name.toLowerCase();
     if (!PSEUDO_HEADERS.has(key)) {
@@ -180,11 +148,6 @@ export class H2Context {
     return this;
   }
 
-  /**
-   * Marks response headers as HPACK sensitive (never-indexed) per RFC 7541 Section 7.1.3.
-   * @param {...string} headerNames
-   * @returns {this}
-   */
   sensitive(...headerNames) {
     if (this._sensitiveHeaderNames === null) {
       this._sensitiveHeaderNames = new Set();
@@ -195,26 +158,31 @@ export class H2Context {
     return this;
   }
 
-  /**
-   * Sets the HTTP status code.
-   * @param {number} code
-   * @returns {this}
-   */
   status(code) {
     this._statusCode = code;
     return this;
   }
 
-  /**
-   * Reads the entire request body as a Buffer (cached after first read).
-   * @param {number} [maxBytes=this._maxBodySize]
-   * @returns {Promise<Buffer>}
-   */
   async readBuffer(maxBytes = this._maxBodySize) {
     if (this._bodyBuffer !== null) return this._bodyBuffer;
     if (this.method === 'GET' || this.method === 'HEAD') {
       this._bodyBuffer = Buffer.alloc(0);
       return this._bodyBuffer;
+    }
+
+    if (typeof this.stream.readAll === 'function') {
+      let buf;
+      try {
+        buf = await this.stream.readAll(maxBytes);
+      } catch (err) {
+        if (err?.code === 'PAYLOAD_TOO_LARGE') {
+          throw HttpError.payloadTooLarge(`Request body exceeds limit of ${maxBytes} bytes`);
+        }
+        throw err;
+      }
+      if (this._onBytesIn) this._onBytesIn(buf.length);
+      this._bodyBuffer = buf;
+      return buf;
     }
 
     const chunks = [];
@@ -230,25 +198,15 @@ export class H2Context {
     }
 
     if (this._onBytesIn) this._onBytesIn(total);
-    this._bodyBuffer = Buffer.concat(chunks);
+    this._bodyBuffer = chunks.length === 1 ? chunks[0] : chunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(chunks);
     return this._bodyBuffer;
   }
 
-  /**
-   * Reads the request body as a UTF-8 string.
-   * @param {number} [maxBytes]
-   * @returns {Promise<string>}
-   */
   async readText(maxBytes) {
     const buf = await this.readBuffer(maxBytes);
     return buf.toString('utf8');
   }
 
-  /**
-   * Reads and parses the request body as JSON, with optional zero-dependency schema validation.
-   * @param {number|{ required?: string[], types?: Record<string, 'string'|'number'|'boolean'|'object'|'array'>, maxBytes?: number }} [optionsOrMaxBytes]
-   * @returns {Promise<any>}
-   */
   async readJson(optionsOrMaxBytes) {
     const isSchema = optionsOrMaxBytes !== null && typeof optionsOrMaxBytes === 'object';
     const maxBytes = isSchema ? optionsOrMaxBytes.maxBytes : optionsOrMaxBytes;
@@ -294,21 +252,11 @@ export class H2Context {
     return parsed;
   }
 
-  /**
-   * Reads and parses `application/x-www-form-urlencoded` body into an object.
-   * @param {number} [maxBytes]
-   * @returns {Promise<Record<string, string>>}
-   */
   async readForm(maxBytes) {
     const raw = await this.readText(maxBytes);
     return Object.fromEntries(new URLSearchParams(raw));
   }
 
-  /**
-   * Reads and parses `multipart/form-data` payloads into `{ fields, files }` with zero dependencies.
-   * @param {number} [maxBytes]
-   * @returns {Promise<{ fields: Record<string, string>, files: Array<{ fieldname: string, filename: string, contentType: string, data: Buffer }> }>}
-   */
   async readMultipart(maxBytes) {
     const ct = String(this.get('content-type') ?? '');
     const match = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(ct);
@@ -326,7 +274,7 @@ export class H2Context {
     let pos = body.indexOf(boundaryBuf);
     while (pos !== -1) {
       const partStart = pos + boundaryBuf.length;
-      if (body[partStart] === 0x2d && body[partStart + 1] === 0x2d) break; // -- closing boundary
+      if (body[partStart] === 0x2d && body[partStart + 1] === 0x2d) break;
 
       const contentStart = body[partStart] === 0x0d && body[partStart + 1] === 0x0a
         ? partStart + 2
@@ -366,12 +314,6 @@ export class H2Context {
     return { fields, files };
   }
 
-  /**
-   * Accepts an RFC 8441 Extended CONNECT stream (`:method: CONNECT`, `:protocol: ...`)
-   * and returns the bidirectional HTTP/2 stream.
-   * @param {Record<string, string|number|string[]>} [headers={}]
-   * @returns {import('node:http2').ServerHttp2Stream}
-   */
   acceptExtendedConnect(headers = {}) {
     if (!this._responded && !this.stream.destroyed && !this.stream.closed) {
       this._responded = true;
@@ -384,10 +326,6 @@ export class H2Context {
     return this.stream;
   }
 
-  /**
-   * Sends RFC 8297 `103 Early Hints` informational headers before the final response.
-   * @param {Record<string, string|string[]>} headers
-   */
   earlyHints(headers) {
     if (this.stream.destroyed || this.stream.closed || this._responded) return;
     if (typeof this.stream.additionalHeaders === 'function') {
@@ -398,14 +336,6 @@ export class H2Context {
     }
   }
 
-  /**
-   * Initiates an HTTP/2 Server Push stream if supported by the client (`enablePush`).
-   * Resolves with the pushed stream or `null` if push is disabled/rejected.
-   *
-   * @param {string} path
-   * @param {Record<string, string|number|string[]>} [headers={}]
-   * @returns {Promise<import('node:http2').ServerHttp2Stream|null>}
-   */
   push(path, headers = {}) {
     if (!this.stream.pushAllowed || this.stream.destroyed || this.stream.closed) {
       return Promise.resolve(null);
@@ -428,14 +358,6 @@ export class H2Context {
     });
   }
 
-  /**
-   * Pushes an asset/payload over HTTP/2 Server Push in a single call.
-   * @param {string} assetPath
-   * @param {string|Buffer} content
-   * @param {string} [contentType='application/octet-stream']
-   * @param {Record<string, string|number|string[]>} [headers={}]
-   * @returns {Promise<boolean>}
-   */
   async pushAsset(assetPath, content, contentType = 'application/octet-stream', headers = {}) {
     const ps = await this.push(assetPath, headers);
     if (!ps || ps.destroyed || ps.closed) return false;
@@ -450,21 +372,10 @@ export class H2Context {
     return true;
   }
 
-  /**
-   * Pushes a JSON payload over HTTP/2 Server Push.
-   * @param {string} assetPath
-   * @param {unknown} data
-   * @param {Record<string, string|number|string[]>} [headers={}]
-   * @returns {Promise<boolean>}
-   */
   pushJson(assetPath, data, headers = {}) {
     return this.pushAsset(assetPath, JSON.stringify(data), 'application/json; charset=utf-8', headers);
   }
 
-  /**
-   * Opens a Server-Sent Events (SSE) stream over HTTP/2.
-   * @returns {{ send: (data: unknown, event?: string, id?: string) => void, comment: (text: string) => void, close: () => void }}
-   */
   sse() {
     const stream = this.stream;
     const onBytesOut = this._onBytesOut;
@@ -508,18 +419,12 @@ export class H2Context {
     };
   }
 
-  /**
-   * Sends a response with automatic compression negotiation and HEAD handling.
-   * @param {string|Buffer|Uint8Array|null} [body='']
-   * @param {number} [statusCode]
-   */
   send(body = '', statusCode) {
     if (this._responded || this.stream.destroyed || this.stream.closed) return;
     this._responded = true;
 
     const status = statusCode ?? this._statusCode;
 
-    // Ultra-fast zero-allocation path for plain 200 text/json without custom headers
     if (
       this._resHeaders === null &&
       this._sensitiveHeaderNames === null &&
@@ -528,8 +433,13 @@ export class H2Context {
       typeof body === 'string' &&
       (!this._compression?.enabled || body.length < (this._compression.threshold ?? 16384))
     ) {
-      this.stream.respond(this._poweredBy ? STATIC_TEXT_200_VOID : STATIC_TEXT_200_PLAIN);
-      this.stream.end(body);
+      const hdrs = this._poweredBy ? STATIC_TEXT_200_VOID : STATIC_TEXT_200_PLAIN;
+      if (typeof this.stream.respondAndEnd === 'function') {
+        this.stream.respondAndEnd(hdrs, body);
+      } else {
+        this.stream.respond(hdrs);
+        this.stream.end(body);
+      }
       if (this._onBytesOut) this._onBytesOut(body.length);
       return;
     }
@@ -553,7 +463,7 @@ export class H2Context {
     const buf = Buffer.isBuffer(body)
       ? body
       : body instanceof Uint8Array
-        ? Buffer.from(body)
+        ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
         : Buffer.from(String(body), 'utf8');
 
     const contentType = String(headers['content-type'] ?? 'text/plain; charset=utf-8');
@@ -592,21 +502,19 @@ export class H2Context {
       return;
     }
 
-    this.stream.respond(headers);
-    this.stream.end(buf);
+    if (typeof this.stream.respondAndEnd === 'function') {
+      this.stream.respondAndEnd(headers, buf);
+    } else {
+      this.stream.respond(headers);
+      this.stream.end(buf);
+    }
     if (this._onBytesOut) this._onBytesOut(buf.length);
   }
 
-  /**
-   * Sends a JSON response.
-   * @param {unknown} data
-   * @param {number} [statusCode]
-   */
   json(data, statusCode) {
     const str = JSON.stringify(data);
     const status = statusCode ?? this._statusCode;
 
-    // Ultra-fast zero-allocation path for standard 200 JSON responses
     if (
       !this._responded &&
       !this.stream.destroyed &&
@@ -618,8 +526,13 @@ export class H2Context {
       (!this._compression?.enabled || str.length < (this._compression.threshold ?? 16384))
     ) {
       this._responded = true;
-      this.stream.respond(this._poweredBy ? STATIC_JSON_200_VOID : STATIC_JSON_200_PLAIN);
-      this.stream.end(str);
+      const hdrs = this._poweredBy ? STATIC_JSON_200_VOID : STATIC_JSON_200_PLAIN;
+      if (typeof this.stream.respondAndEnd === 'function') {
+        this.stream.respondAndEnd(hdrs, str);
+      } else {
+        this.stream.respond(hdrs);
+        this.stream.end(str);
+      }
       if (this._onBytesOut) this._onBytesOut(str.length);
       return;
     }
@@ -631,11 +544,6 @@ export class H2Context {
     return this.send(str, statusCode);
   }
 
-  /**
-   * Sends a standardized `voidh2` OK JSON envelope (`{ ok: true, void: 'ok', ... }`).
-   * @param {unknown} [data]
-   * @param {number} [statusCode=200]
-   */
   voidOk(data, statusCode = 200) {
     const payload = data === undefined
       ? { ok: true, void: 'ok' }
@@ -643,9 +551,6 @@ export class H2Context {
     return this.json(payload, statusCode);
   }
 
-  /**
-   * Releases internal references after stream completion to prevent memory retention.
-   */
   _release() {
     this._bodyBuffer = null;
     this._resHeaders = null;
@@ -655,11 +560,6 @@ export class H2Context {
     this._sensitiveHeaderNames = null;
   }
 
-  /**
-   * Sends a plain text response.
-   * @param {string} content
-   * @param {number} [statusCode]
-   */
   async text(content, statusCode) {
     if (this._resHeaders === null && (statusCode ?? this._statusCode) === 200) {
       return this.send(String(content), 200);
@@ -671,11 +571,6 @@ export class H2Context {
     return this.send(String(content), statusCode);
   }
 
-  /**
-   * Sends an HTML response.
-   * @param {string} content
-   * @param {number} [statusCode]
-   */
   async html(content, statusCode) {
     if (this._resHeaders === null) this._resHeaders = {};
     if (!this._resHeaders['content-type']) {
@@ -684,21 +579,11 @@ export class H2Context {
     return this.send(String(content), statusCode);
   }
 
-  /**
-   * Sends an HTTP redirect response.
-   * @param {string} location
-   * @param {number} [statusCode=302]
-   */
   async redirect(location, statusCode = 302) {
     this.set('location', location);
     await this.send('', statusCode);
   }
 
-  /**
-   * Pipes a Node.js Readable stream directly to the HTTP/2 stream.
-   * @param {import('node:stream').Readable} readable
-   * @param {number} [statusCode]
-   */
   pipe(readable, statusCode) {
     if (this._responded || this.stream.destroyed || this.stream.closed) return;
     this._responded = true;
@@ -720,13 +605,6 @@ export class H2Context {
     readable.pipe(this.stream);
   }
 
-  /**
-   * Streams a static file with automatic MIME detection, weak ETag, `304 Not Modified`,
-   * and `206 Partial Content` byte-range support.
-   *
-   * @param {string} filePath
-   * @param {{ cacheControl?: string, root?: string }} [options={}]
-   */
   async sendFile(filePath, options = {}) {
     if (this._responded || this.stream.destroyed || this.stream.closed) return;
 
@@ -802,32 +680,18 @@ export class H2Context {
   }
 }
 
-/**
- * Composable HTTP/2 router supporting middleware, route groups, and parametric paths.
- */
 export class Router {
-  /**
-   * @param {string} [prefix='']
-   */
   constructor(prefix = '') {
     this.prefix = prefix === '/' ? '' : prefix.replace(/\/+$/, '');
-    /** @type {Array<{ prefix: string, handler: Function }>} */
     this.middlewares = [];
-    /** @type {Array<{ method: string, exact: string|null, regex: RegExp|null, keys: string[], handlers: Function[] }>} */
     this.routes = [];
-    /** @type {Map<string, Function>} */
     this._exactMap = new Map();
-    /** @type {Map<string, Function[]>} */
+    this._exactGet = new Map();
+    this._exactPost = new Map();
     this._compiledExact = new Map();
     this._dirty = false;
   }
 
-  /**
-   * Registers middleware globally or scoped to a path prefix.
-   * @param {string|Function} prefixOrHandler
-   * @param {...Function} handlers
-   * @returns {this}
-   */
   use(prefixOrHandler, ...handlers) {
     this._dirty = true;
     if (typeof prefixOrHandler === 'function') {
@@ -844,12 +708,6 @@ export class Router {
     return this;
   }
 
-  /**
-   * Mounts a child router or group callback under a path prefix.
-   * @param {string} prefix
-   * @param {(router: Router) => void} builder
-   * @returns {this}
-   */
   group(prefix, builder) {
     this._dirty = true;
     const child = new Router(this._joinPath(prefix));
@@ -858,6 +716,8 @@ export class Router {
     this.routes.push(...child.routes);
     for (const [k, v] of child._exactMap) {
       this._exactMap.set(k, v);
+      if (k.startsWith('GET:')) this._exactGet.set(k.slice(4), v);
+      else if (k.startsWith('POST:')) this._exactPost.set(k.slice(5), v);
     }
     return this;
   }
@@ -868,13 +728,6 @@ export class Router {
     return joined === '/' ? '/' : joined.replace(/\/+$/, '') || '/';
   }
 
-  /**
-   * Registers a route for a specific HTTP method (or `*` for all methods).
-   * @param {string} method
-   * @param {string} routePath
-   * @param {...Function} handlers
-   * @returns {this}
-   */
   on(method, routePath, ...handlers) {
     this._dirty = true;
     const upper = method.toUpperCase();
@@ -887,6 +740,8 @@ export class Router {
     });
     if (compiled.exact !== null && handlers.length === 1 && upper !== '*') {
       this._exactMap.set(`${upper}:${compiled.exact}`, handlers[0]);
+      if (upper === 'GET') this._exactGet.set(compiled.exact, handlers[0]);
+      else if (upper === 'POST') this._exactPost.set(compiled.exact, handlers[0]);
       if (upper === 'GET' && !this._exactMap.has(`HEAD:${compiled.exact}`)) {
         this._exactMap.set(`HEAD:${compiled.exact}`, handlers[0]);
       }
@@ -925,22 +780,22 @@ export class Router {
     this._dirty = false;
   }
 
-  /**
-   * Dispatches an H2Context through pre-compiled middleware and route handlers.
-   * @param {H2Context} ctx
-   */
   handle(ctx) {
     if (this._dirty) this._compile();
     const reqPath = ctx.path;
 
-    // Fast path 1: zero middleware + single exact handler
     if (this.middlewares.length === 0) {
-      const fastHandler = this._exactMap.get(`${ctx.method}:${reqPath}`);
+      const m = ctx.method;
+      const fastHandler = m === 'GET'
+        ? this._exactGet.get(reqPath)
+        : m === 'POST'
+          ? this._exactPost.get(reqPath)
+          : this._exactMap.get(`${m}:${reqPath}`);
       if (fastHandler !== undefined) {
         return fastHandler(ctx);
       }
     } else {
-      // Fast path 2: pre-compiled exact route + middleware pipeline (zero filter/array alloc)
+
       const compiled = this._compiledExact.get(`${ctx.method}:${reqPath}`);
       if (compiled !== undefined) {
         if (compiled.length === 1) return compiled[0](ctx);
@@ -1009,15 +864,6 @@ export class Router {
 export const VoidContext = H2Context;
 export const VoidRouter = Router;
 
-/**
- * Built-in zero-dependency CORS middleware with automatic `OPTIONS` preflight handling.
- * @param {object} [options]
- * @param {string|string[]} [options.origin='*']
- * @param {string} [options.methods='GET,POST,PUT,PATCH,DELETE,OPTIONS']
- * @param {string} [options.headers='Content-Type,Authorization,X-Requested-With']
- * @param {boolean} [options.credentials=false]
- * @param {number} [options.maxAge=86400]
- */
 export function voidCors(options = {}) {
   const allowOrigin = options.origin ?? '*';
   const methods = options.methods ?? 'GET,POST,PUT,PATCH,DELETE,OPTIONS';
@@ -1046,9 +892,6 @@ export function voidCors(options = {}) {
   };
 }
 
-/**
- * Built-in zero-dependency HTTP security headers middleware.
- */
 export function voidSecurityHeaders(options = {}) {
   const hsts = options.hsts ?? 'max-age=31536000; includeSubDomains';
   const frameOptions = options.frameOptions ?? 'DENY';

@@ -1,18 +1,174 @@
-import type * as http2 from 'node:http2';
 import type { EventEmitter } from 'node:events';
-import type { Readable } from 'node:stream';
+import type { Duplex, Readable } from 'node:stream';
+import type * as net from 'node:net';
+import type * as tls from 'node:tls';
+
+export type IncomingHttpHeaders = Record<string, string | string[] | undefined> & {
+  ':status'?: number;
+  ':method'?: string;
+  ':path'?: string;
+  ':scheme'?: string;
+  ':authority'?: string;
+  ':protocol'?: string;
+};
+
+export interface VoidH2ConstantsMap {
+  NGHTTP2_SESSION_SERVER: number;
+  NGHTTP2_SESSION_CLIENT: number;
+  NGHTTP2_NO_ERROR: number;
+  NGHTTP2_PROTOCOL_ERROR: number;
+  NGHTTP2_INTERNAL_ERROR: number;
+  NGHTTP2_FLOW_CONTROL_ERROR: number;
+  NGHTTP2_SETTINGS_TIMEOUT: number;
+  NGHTTP2_STREAM_CLOSED: number;
+  NGHTTP2_FRAME_SIZE_ERROR: number;
+  NGHTTP2_REFUSED_STREAM: number;
+  NGHTTP2_CANCEL: number;
+  NGHTTP2_COMPRESSION_ERROR: number;
+  NGHTTP2_CONNECT_ERROR: number;
+  NGHTTP2_ENHANCE_YOUR_CALM: number;
+  NGHTTP2_INADEQUATE_SECURITY: number;
+  NGHTTP2_HTTP_1_1_REQUIRED: number;
+  NGHTTP2_SETTINGS_HEADER_TABLE_SIZE: number;
+  NGHTTP2_SETTINGS_ENABLE_PUSH: number;
+  NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS: number;
+  NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE: number;
+  NGHTTP2_SETTINGS_MAX_FRAME_SIZE: number;
+  NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE: number;
+  NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL: number;
+  MIN_MAX_FRAME_SIZE: number;
+  MAX_MAX_FRAME_SIZE: number;
+  MAX_INITIAL_WINDOW_SIZE: number;
+  PADDING_STRATEGY_NONE: number;
+  PADDING_STRATEGY_ALIGNED: number;
+  PADDING_STRATEGY_MAX: number;
+  PADDING_STRATEGY_CALLBACK: number;
+  HTTP2_HEADER_STATUS: ':status';
+  HTTP2_HEADER_METHOD: ':method';
+  HTTP2_HEADER_AUTHORITY: ':authority';
+  HTTP2_HEADER_SCHEME: ':scheme';
+  HTTP2_HEADER_PATH: ':path';
+  HTTP2_HEADER_PROTOCOL: ':protocol';
+  [key: string]: number | string;
+}
+
+export class VoidH2Stream extends Duplex {
+  id: number;
+  session: VoidH2Session;
+  rstCode: number;
+  readonly closed: boolean;
+  readonly aborted: boolean;
+  readonly pushAllowed: boolean;
+  setTimeout(ms: number, callback?: () => void): this;
+  respond(headers?: Record<string, unknown>, options?: { endStream?: boolean }): this;
+  additionalHeaders(headers?: Record<string, unknown>): this;
+  pushStream(headers: Record<string, unknown>, callback: (err: Error | null, pushStream?: VoidH2Stream) => void): void;
+  priority(opts?: { weight?: number; parent?: number; exclusive?: boolean }): this;
+  close(code?: number, callback?: () => void): void;
+}
+
+export class VoidH2Session extends EventEmitter {
+  socket: tls.TLSSocket | net.Socket;
+  encrypted: boolean;
+  alpnProtocol: string;
+  localSettings: H2Settings;
+  remoteSettings: H2Settings;
+  closed: boolean;
+  destroyed: boolean;
+  request(headers?: Record<string, unknown>, options?: { endStream?: boolean }): VoidH2Stream;
+  ping(cb: (err: Error | null, duration: number, payload: Buffer) => void): boolean;
+  ping(payload: Buffer, cb: (err: Error | null, duration: number, payload: Buffer) => void): boolean;
+  settings(newSettings?: H2Settings, callback?: (err: Error | null) => void): void;
+  goaway(code?: number, lastStreamID?: number, opaqueData?: Buffer): void;
+  close(callback?: () => void): void;
+  destroy(err?: Error, code?: number): void;
+  setTimeout(ms: number, callback?: () => void): this;
+}
+
+export class VoidServerSession extends VoidH2Session {}
+export class VoidClientSession extends VoidH2Session {}
+
+export class HpackEncoder {
+  constructor(maxTableSize?: number, options?: { huffman?: boolean });
+  updateMaxTableSize(newMax: number): void;
+  encode(headers: Record<string, unknown>): Buffer;
+}
+
+export class HpackDecoder {
+  constructor(maxTableSize?: number, maxHeaderListSize?: number);
+  setProtocolMaxSize(maxSize: number): void;
+  decode(buf: Buffer): IncomingHttpHeaders;
+}
+
+export interface VoidHpackPrepareSpec {
+  method?: string;
+  path?: string;
+  scheme?: string;
+  authority?: string;
+  headers?: Record<string, string | number | string[]>;
+  body?: string | Buffer | Uint8Array | Record<string, unknown> | null;
+  huffman?: boolean;
+  indexed?: boolean;
+  sensitive?: string[];
+  count?: number;
+}
+
+export class VoidHpackTemplate {
+  method: string;
+  path: string;
+  scheme: string;
+  authority: string;
+  huffman: boolean;
+  indexed: boolean;
+  count: number;
+  headers: Record<string, string | string[]>;
+  hpackBlock: Buffer;
+  headersFrame: Buffer;
+  buffer: Buffer;
+  unitLen: number;
+  dataOffset: number;
+  version: number;
+  repackCount: number;
+  constructor(spec?: VoidHpackPrepareSpec);
+  set(name: string, value: string | number | string[] | null | undefined): this;
+  setHeader(name: string, value: string | number | string[] | null | undefined): this;
+  unset(name: string): this;
+  removeHeader(name: string): this;
+  setBody(body: string | Buffer | Uint8Array | Record<string, unknown> | null | undefined): this;
+  update(patch?: VoidHpackPrepareSpec): this;
+  repack(forceAll?: boolean): this;
+  encodePair(name: string, value: string | number | string[]): Buffer;
+  getEncoded(name: string): Buffer | undefined;
+  setEncoded(name: string, hpackBuf: Buffer, value?: string | number | string[]): this;
+  clone(overrides?: VoidHpackPrepareSpec): VoidHpackTemplate;
+  getHeaders(): IncomingHttpHeaders;
+}
+
+export function prepareHeaders(spec?: VoidHpackPrepareSpec): VoidHpackTemplate;
+
+export function huffmanEncode(buf: Buffer): Buffer;
+export function huffmanDecode(buf: Buffer): Buffer;
+export const H2_PREFACE: Buffer;
+export const H2_FRAME: Readonly<Record<string, number>>;
+export const H2_FLAG: Readonly<Record<string, number>>;
+export const sensitiveHeaders: unique symbol;
 
 export type H2PresetName =
   | 'default'
   | 'fast'
+  | 'fastest'
   | 'lowlatency'
   | 'strict'
   | 'stream'
+  | 'chrome'
+  | 'browser'
   | 'voidStandard'
   | 'voidHyper'
+  | 'voidFastest'
   | 'voidZeroLatency'
   | 'voidFortress'
   | 'voidStream'
+  | 'voidBrowser'
   | 'standard'
   | 'highThroughput'
   | 'lowLatency'
@@ -41,11 +197,25 @@ export interface H2SessionOptions {
   maxSessionRejectedStreams?: number;
   strictFieldWhitespaceValidation?: boolean;
   unknownProtocolTimeout?: number;
+  connectionWindowSize?: number;
   selectPadding?: (frameLen: number, maxFrameLen: number) => number;
 }
 
-export const H2Constants: typeof http2.constants;
-export const VoidConstants: typeof http2.constants;
+export const H2Constants: VoidH2ConstantsMap;
+export const VoidConstants: VoidH2ConstantsMap & {
+  VOID_CODE_OK: number;
+  VOID_CODE_PROTOCOL_ERROR: number;
+  VOID_CODE_INTERNAL_ERROR: number;
+  VOID_CODE_FLOW_CONTROL: number;
+  VOID_CODE_TIMEOUT: number;
+  VOID_CODE_STREAM_CLOSED: number;
+  VOID_CODE_FRAME_SIZE: number;
+  VOID_CODE_REFUSED: number;
+  VOID_CODE_CANCEL: number;
+  VOID_CODE_COMPRESSION: number;
+  VOID_CODE_ENHANCE_CALM: number;
+  VOID_CODE_INADEQUATE_SECURITY: number;
+};
 export const H2_ERROR_NAMES: Readonly<Record<number, string>>;
 export const VOID_ERROR_NAMES: Readonly<Record<number, string>>;
 export const H2_CIPHERS: string;
@@ -160,6 +330,9 @@ export type VoidCipherProfileName =
   | 'strict'
   | 'chacha'
   | 'compat'
+  | 'chrome'
+  | 'browser'
+  | 'voidBrowser'
   | 'voidUltraFast'
   | 'voidQuantumHardened'
   | 'voidChaChaEdge'
@@ -185,7 +358,7 @@ export class VoidShield {
     maxBuckets?: number;
     keyGenerator?: (ctx: H2Context) => string;
   });
-  attachSession(session: http2.ServerHttp2Session, onTrip?: (reason: string) => void): void;
+  attachSession(session: VoidServerSession, onTrip?: (reason: string) => void): void;
   consume(key: string): number;
   prune(now?: number): void;
   middleware(): RouteHandler;
@@ -279,9 +452,9 @@ export interface SseWriter {
 }
 
 export class H2Context {
-  stream: http2.ServerHttp2Stream;
-  session: http2.Http2Session | undefined;
-  headers: http2.IncomingHttpHeaders;
+  stream: VoidH2Stream;
+  session: VoidH2Session | undefined;
+  headers: IncomingHttpHeaders;
   method: string;
   rawPath: string;
   path: string;
@@ -307,9 +480,9 @@ export class H2Context {
     fields: Record<string, string>;
     files: Array<{ fieldname: string; filename: string; contentType: string; data: Buffer }>;
   }>;
-  acceptExtendedConnect(headers?: Record<string, string | number | string[]>): http2.ServerHttp2Stream;
+  acceptExtendedConnect(headers?: Record<string, string | number | string[]>): VoidH2Stream;
   earlyHints(headers: Record<string, string | string[]>): void;
-  push(path: string, headers?: Record<string, string | number | string[]>): Promise<http2.ServerHttp2Stream | null>;
+  push(path: string, headers?: Record<string, string | number | string[]>): Promise<VoidH2Stream | null>;
   pushAsset(assetPath: string, content: string | Buffer, contentType?: string, headers?: Record<string, string | number | string[]>): Promise<boolean>;
   pushJson(assetPath: string, data: unknown, headers?: Record<string, string | number | string[]>): Promise<boolean>;
   sse(): SseWriter;
@@ -342,8 +515,38 @@ export class Router {
   handle(ctx: H2Context): Promise<void>;
 }
 
+export interface VoidFastestConfigOptions {
+  preset: 'fastest';
+  fastest: true;
+  cipherProfile: VoidCipherProfileName;
+  loadBalance: 'roundRobin';
+  maxConnections: number;
+  connections: number;
+  pingInterval: number;
+  pingIntervalMs: number;
+  timeout: number;
+  retries: number;
+  requestTimeout: number;
+  idleTimeout: number;
+  shield: false;
+  telemetry: false;
+  poweredBy: false;
+  compression: { enabled: false };
+  [key: string]: unknown;
+}
+
+export const config: {
+  readonly isFastest: boolean;
+  fastest(): VoidFastestConfigOptions;
+  fastest(enabled: boolean): typeof config;
+  fastest<T extends { enableFastest(): T }>(instance: T): T;
+  fastest(overrides: Record<string, unknown>): VoidFastestConfigOptions;
+};
+
 export interface ServerOptions {
   preset?: H2PresetName;
+  fastest?: boolean;
+  telemetry?: boolean;
   settings?: H2Settings;
   sessionOptions?: H2SessionOptions;
   tls?: Record<string, unknown> & { cipherProfile?: VoidCipherProfileName; ticketKeys?: Buffer };
@@ -381,8 +584,8 @@ export class VoidH2Server extends EventEmitter {
   isSecure: boolean;
   allowHTTP1: boolean;
   router: Router;
-  raw: http2.Http2Server | http2.Http2SecureServer;
-  sessions: Set<http2.ServerHttp2Session>;
+  raw: tls.Server | net.Server;
+  sessions: Set<VoidServerSession>;
 
   constructor(options?: ServerOptions);
   use(prefixOrHandler: string | RouteHandler, ...handlers: RouteHandler[]): this;
@@ -398,6 +601,7 @@ export class VoidH2Server extends EventEmitter {
   all(path: string, ...handlers: RouteHandler[]): this;
 
   updateSettings(newSettings: H2Settings): H2Settings;
+  enableFastest(): this;
   metrics(): ServerMetrics;
   health(): {
     status: 'healthy' | 'degraded';
@@ -417,6 +621,7 @@ export function createServer(options?: ServerOptions): VoidH2Server;
 
 export interface ClientOptions {
   preset?: H2PresetName;
+  fastest?: boolean;
   settings?: H2Settings;
   sessionOptions?: H2SessionOptions;
   tls?: Record<string, unknown>;
@@ -443,15 +648,16 @@ export interface ClientRequestOptions {
   hedgeAfterMs?: number;
   responseType?: 'buffer' | 'stream';
   stream?: boolean;
+  prepared?: VoidHpackTemplate;
   priority?: { weight?: number; parent?: number; exclusive?: boolean };
-  onEarlyHints?: (headers: http2.IncomingHttpHeaders) => void;
-  onPush?: (stream: http2.ClientHttp2Stream, headers: http2.IncomingHttpHeaders) => void;
+  onEarlyHints?: (headers: IncomingHttpHeaders) => void;
+  onPush?: (stream: VoidH2Stream, headers: IncomingHttpHeaders) => void;
 }
 
 export interface ClientResponse {
   status: number;
   ok: boolean;
-  headers: http2.IncomingHttpHeaders;
+  headers: IncomingHttpHeaders;
   body: Buffer;
   stream?: NodeJS.ReadableStream;
   text(): string;
@@ -464,9 +670,12 @@ export class VoidH2Client extends EventEmitter {
   sessionOptions: H2SessionOptions;
 
   constructor(origin: string | URL, options?: ClientOptions);
+  enableFastest(): this;
   warmup(count?: number): Promise<void>;
   ping(): Promise<number>;
-  openStream(options?: Omit<ClientRequestOptions, 'body' | 'timeout' | 'retries'>): http2.ClientHttp2Stream;
+  openStream(options?: Omit<ClientRequestOptions, 'body' | 'timeout' | 'retries'>): VoidH2Stream;
+  prepare(spec?: VoidHpackPrepareSpec): VoidHpackTemplate;
+  sendPrepared(prepared: VoidHpackTemplate, options?: Omit<ClientRequestOptions, 'prepared'>): Promise<ClientResponse>;
   request(options?: ClientRequestOptions): Promise<ClientResponse>;
   get(path: string, opts?: Omit<ClientRequestOptions, 'method' | 'path'>): Promise<ClientResponse>;
   head(path: string, opts?: Omit<ClientRequestOptions, 'method' | 'path'>): Promise<ClientResponse>;
@@ -521,7 +730,9 @@ export const VoidHpack: Readonly<{
     scheme?: string;
     authority?: string;
     headers?: Record<string, string>;
+    indexed?: boolean;
   }): Buffer;
+  prepare(spec?: VoidHpackPrepareSpec): VoidHpackTemplate;
 }>;
 
 export class VoidWire extends EventEmitter {
@@ -530,6 +741,8 @@ export class VoidWire extends EventEmitter {
     host: string;
     port?: number;
     servername?: string;
+    fastest?: boolean;
+    preset?: H2PresetName;
     cipherProfile?: VoidCipherProfileName;
     ciphers?: string | string[];
     rejectUnauthorized?: boolean;
@@ -539,46 +752,28 @@ export class VoidWire extends EventEmitter {
     reconnectDelayMs?: number;
     settingsPairs?: Array<[number, number]>;
   });
+  enableFastest(): this;
   connect(): Promise<void>;
-  compile(spec: {
-    method?: string;
-    path?: string;
-    scheme?: string;
-    authority?: string;
-    headers?: Record<string, string>;
-    body?: string | Buffer | null;
-    count?: number;
-  }): VoidWireBatch;
-  fire(compiled: VoidWireBatch): { minSid: number; maxSid: number } | null;
-  send(spec: {
-    method?: string;
-    path?: string;
-    scheme?: string;
-    authority?: string;
-    headers?: Record<string, string>;
-    body?: string | Buffer | null;
-  }): Promise<{
+  prepare(spec?: VoidHpackPrepareSpec): VoidHpackTemplate;
+  compile(spec: VoidHpackPrepareSpec | VoidHpackTemplate): VoidWireBatch;
+  fire(compiled: VoidWireBatch | VoidHpackTemplate): { minSid: number; maxSid: number } | null;
+  send(spec: VoidHpackPrepareSpec | VoidHpackTemplate): Promise<{
     sid: number;
     status: number;
+    headers: IncomingHttpHeaders;
     ok: boolean;
     body: Buffer;
     text(): string;
     json<T = unknown>(): T;
   }>;
-  request(spec: {
-    method?: string;
-    path?: string;
-    scheme?: string;
-    authority?: string;
-    headers?: Record<string, string>;
-    body?: string | Buffer | null;
-  }): { minSid: number; maxSid: number } | null;
+  request(spec: VoidHpackPrepareSpec | VoidHpackTemplate): { minSid: number; maxSid: number } | null;
   close(): void;
 }
 
 export class VoidWirePool {
   wires: VoidWire[];
   constructor(options: ConstructorParameters<typeof VoidWire>[0] & { connections?: number });
+  enableFastest(): this;
   connect(): Promise<void>;
   next(): VoidWire;
   compile(spec: Parameters<VoidWire['compile']>[0]): VoidWireBatch;

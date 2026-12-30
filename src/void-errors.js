@@ -1,43 +1,10 @@
-import http2 from 'node:http2';
+import { H2Constants as constants, H2_ERROR_NAMES as ERROR_NAMES } from './void-constants.js';
 
-const { constants } = http2;
-
-/**
- * Mapping of common HTTP/2 nghttp2 error codes to human-readable names.
- * @type {Readonly<Record<number, string>>}
- */
-export const H2_ERROR_NAMES = Object.freeze({
-  [constants.NGHTTP2_NO_ERROR]: 'NGHTTP2_NO_ERROR',
-  [constants.NGHTTP2_PROTOCOL_ERROR]: 'NGHTTP2_PROTOCOL_ERROR',
-  [constants.NGHTTP2_INTERNAL_ERROR]: 'NGHTTP2_INTERNAL_ERROR',
-  [constants.NGHTTP2_FLOW_CONTROL_ERROR]: 'NGHTTP2_FLOW_CONTROL_ERROR',
-  [constants.NGHTTP2_SETTINGS_TIMEOUT]: 'NGHTTP2_SETTINGS_TIMEOUT',
-  [constants.NGHTTP2_STREAM_CLOSED]: 'NGHTTP2_STREAM_CLOSED',
-  [constants.NGHTTP2_FRAME_SIZE_ERROR]: 'NGHTTP2_FRAME_SIZE_ERROR',
-  [constants.NGHTTP2_REFUSED_STREAM]: 'NGHTTP2_REFUSED_STREAM',
-  [constants.NGHTTP2_CANCEL]: 'NGHTTP2_CANCEL',
-  [constants.NGHTTP2_COMPRESSION_ERROR]: 'NGHTTP2_COMPRESSION_ERROR',
-  [constants.NGHTTP2_CONNECT_ERROR]: 'NGHTTP2_CONNECT_ERROR',
-  [constants.NGHTTP2_ENHANCE_YOUR_CALM]: 'NGHTTP2_ENHANCE_YOUR_CALM',
-  [constants.NGHTTP2_INADEQUATE_SECURITY]: 'NGHTTP2_INADEQUATE_SECURITY',
-  [constants.NGHTTP2_HTTP_1_1_REQUIRED]: 'NGHTTP2_HTTP_1_1_REQUIRED'
-});
+export const H2_ERROR_NAMES = ERROR_NAMES;
 
 export const VOID_ERROR_NAMES = H2_ERROR_NAMES;
 
-/**
- * Base error class for all voidh2 operational, protocol, and configuration errors.
- */
 export class VoidH2Error extends Error {
-  /**
-   * @param {string} message - Human-readable error description.
-   * @param {object} [options]
-   * @param {string} [options.code='VOIDH2_ERROR'] - Machine-readable error code.
-   * @param {number} [options.http2Code] - RFC 9113 / nghttp2 numeric error code.
-   * @param {number} [options.statusCode] - Associated HTTP status code if applicable.
-   * @param {unknown} [options.details] - Extra diagnostic metadata.
-   * @param {Error} [options.cause] - Underlying error cause.
-   */
   constructor(message, options = {}) {
     super(message, options.cause ? { cause: options.cause } : undefined);
     this.name = 'VoidH2Error';
@@ -49,19 +16,7 @@ export class VoidH2Error extends Error {
   }
 }
 
-/**
- * HTTP-level error thrown inside route handlers or middleware to return structured responses.
- */
 export class HttpError extends VoidH2Error {
-  /**
-   * @param {number} statusCode - HTTP status code (4xx/5xx).
-   * @param {string} [message] - Error message.
-   * @param {object} [options]
-   * @param {string} [options.code] - Machine-readable error code.
-   * @param {unknown} [options.details] - Additional details to include in JSON error payloads.
-   * @param {boolean} [options.expose] - Whether to expose the message to clients (defaults true for 4xx).
-   * @param {Error} [options.cause] - Underlying cause.
-   */
   constructor(statusCode, message, options = {}) {
     const status = Number.isInteger(statusCode) ? statusCode : 500;
     const defaultMessage = STATUS_MESSAGES[status] ?? 'HTTP Error';

@@ -1,24 +1,13 @@
 import crypto from 'node:crypto';
 import { compressBuffer, isCompressibleType, negotiateEncoding } from './void-codec.js';
 
-/**
- * voidsociety Zero-Copy In-Memory Response & ETag Cache.
- * Pre-compresses cacheable payloads (br/gzip) once and serves subsequent hits with zero CPU overhead.
- */
 export class VoidCache {
-  /**
-   * @param {object} [options]
-   * @param {number} [options.maxEntries=500] - Maximum cached routes/variants.
-   * @param {number} [options.ttlMs=30000] - Default cache entry TTL in ms.
-   * @param {number} [options.minCompressBytes=512] - Minimum payload size to pre-compress.
-   */
   constructor(options = {}) {
     this.maxEntries = options.maxEntries ?? 500;
-    this.maxTotalBytes = options.maxTotalBytes ?? 32 * 1024 * 1024; // 32 MiB cap
+    this.maxTotalBytes = options.maxTotalBytes ?? 32 * 1024 * 1024;
     this.ttlMs = options.ttlMs ?? 30_000;
     this.minCompressBytes = options.minCompressBytes ?? 512;
 
-    /** @type {Map<string, { status: number, contentType: string, etag: string, raw: Buffer, br?: Buffer, gzip?: Buffer, sizeBytes: number, expiresAt: number }>} */
     this._store = new Map();
     this.currentBytes = 0;
     this.stats = { hits: 0, misses: 0, notModified: 0, evictions: 0 };
@@ -33,15 +22,6 @@ export class VoidCache {
     }
   }
 
-  /**
-   * Stores a response buffer in the cache and computes its weak ETag + compressed variants.
-   * @param {string} key
-   * @param {Buffer} raw
-   * @param {object} [opts]
-   * @param {number} [opts.status=200]
-   * @param {string} [opts.contentType='application/json; charset=utf-8']
-   * @param {number} [opts.ttlMs]
-   */
   async set(key, raw, opts = {}) {
     if (this._store.has(key)) {
       this._evictKey(key);
@@ -86,10 +66,6 @@ export class VoidCache {
     return entry;
   }
 
-  /**
-   * Retrieves a valid (non-expired) cache entry and refreshes its LRU position.
-   * @param {string} key
-   */
   get(key) {
     const entry = this._store.get(key);
     if (!entry) return null;
@@ -107,10 +83,6 @@ export class VoidCache {
     this.currentBytes = 0;
   }
 
-  /**
-   * Middleware that caches GET/HEAD JSON/text responses automatically.
-   * @param {{ ttlMs?: number }} [options]
-   */
   middleware(options = {}) {
     return async (ctx, next) => {
       if (ctx.method !== 'GET' && ctx.method !== 'HEAD') {
@@ -155,7 +127,6 @@ export class VoidCache {
       this.stats.misses += 1;
       ctx.set('x-void-cache', 'MISS');
 
-      // Intercept ctx.send once to populate cache
       const origSend = ctx.send.bind(ctx);
       ctx.send = async (body = '', statusCode) => {
         const status = statusCode ?? ctx._statusCode;

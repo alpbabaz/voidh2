@@ -1,21 +1,7 @@
-import http2 from 'node:http2';
+import { H2Constants as constants } from './void-constants.js';
 import { HttpError } from './void-errors.js';
 
-const { constants } = http2;
-
-/**
- * voidsociety L7 & HTTP/2 protocol protection layer.
- * Guards against Rapid Reset (CVE-2023-44487) floods, excessive header counts, and request bursts.
- */
 export class VoidShield {
-  /**
-   * @param {object} [options]
-   * @param {number} [options.rateLimit=200] - Max requests per window per client key.
-   * @param {number} [options.windowMs=10000] - Sliding/token refill window in ms.
-   * @param {number} [options.maxResetsPerWindow=50] - Max RST_STREAM frames allowed per session per window.
-   * @param {number} [options.maxHeadersCount=100] - Max incoming header fields per request.
-   * @param {(ctx: import('./router.js').H2Context) => string} [options.keyGenerator]
-   */
   constructor(options = {}) {
     this.rateLimit = options.rateLimit ?? 200;
     this.windowMs = options.windowMs ?? 10_000;
@@ -28,9 +14,7 @@ export class VoidShield {
       return ctx.session?.socket?.remoteAddress ?? 'local';
     });
 
-    /** @type {Map<string, { tokens: number, lastRefill: number }>} */
     this._buckets = new Map();
-    /** @type {WeakMap<object, { count: number, resetAt: number }>} */
     this._sessionResets = new WeakMap();
 
     this.stats = {
@@ -40,11 +24,6 @@ export class VoidShield {
     };
   }
 
-  /**
-   * Attaches Rapid Reset (RST_STREAM) flood tracking to a ServerHttp2Session.
-   * @param {import('node:http2').ServerHttp2Session} session
-   * @param {(reason: string) => void} [onTrip]
-   */
   attachSession(session, onTrip) {
     this._sessionResets.set(session, { count: 0, resetAt: Date.now() + this.windowMs });
 
@@ -75,17 +54,12 @@ export class VoidShield {
         session.goaway(constants.NGHTTP2_ENHANCE_YOUR_CALM);
         session.destroy();
       } catch {
-        // ignore
+
       }
       if (onTrip) onTrip('RAPID_RESET_FLOOD');
     }
   }
 
-  /**
-   * Consumes one token for the given key; returns remaining tokens or -1 if rate-limited.
-   * @param {string} key
-   * @returns {number}
-   */
   consume(key) {
     const now = Date.now();
     let bucket = this._buckets.get(key);
@@ -106,7 +80,7 @@ export class VoidShield {
         bucket.tokens = Math.min(this.rateLimit, bucket.tokens + refill);
         bucket.lastRefill = now;
       }
-      // Refresh LRU order
+
       this._buckets.delete(key);
       this._buckets.set(key, bucket);
     }
@@ -119,10 +93,6 @@ export class VoidShield {
     return Math.floor(bucket.tokens);
   }
 
-  /**
-   * Evicts stale rate-limit buckets to guarantee zero unbounded memory growth.
-   * @param {number} [now=Date.now()]
-   */
   prune(now = Date.now()) {
     for (const [k, b] of this._buckets) {
       if (now - b.lastRefill > this.windowMs * 2) {
@@ -131,10 +101,6 @@ export class VoidShield {
     }
   }
 
-  /**
-   * Returns a VoidH2 middleware that enforces header limits and rate limiting.
-   * @returns {(ctx: import('./router.js').H2Context, next: () => Promise<void>) => Promise<void>}
-   */
   middleware() {
     return async (ctx, next) => {
       const headerCount = Object.keys(ctx.headers).length;

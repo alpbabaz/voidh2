@@ -1,18 +1,18 @@
-import http2 from 'node:http2';
+import tls from 'node:tls';
+import net from 'node:net';
 import zlib from 'node:zlib';
 import { EventEmitter } from 'node:events';
-import { resolveH2Config } from './void-core.js';
+import { H2Constants as constants } from './void-constants.js';
+import { VoidClientSession } from './void-h2.js';
+import { VOID_CIPHER_PROFILES, resolveVoidCiphers } from './void-tls.js';
+import { config, resolveH2Config } from './void-core.js';
+import { VoidHpackTemplate } from './void-hpack.js';
 import { decompressBuffer } from './void-codec.js';
 import { VoidH2Error } from './void-errors.js';
-
-const { constants } = http2;
 
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS', 'PUT', 'DELETE']);
 const EMPTY_BUF = Buffer.alloc(0);
 
-/**
- * Monomorphic HTTP/2 response wrapper avoiding per-request closure allocations.
- */
 class VoidResponse {
   constructor(status, headers, body) {
     this.status = status;
@@ -34,16 +34,12 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-/**
- * voidsociety Circuit Breaker for resilient HTTP/2 upstream origins.
- * States: CLOSED (normal) -> OPEN (fast-fail) -> HALF_OPEN (probe recovery).
- */
+function isEmptyObject(obj) {
+  for (const _ in obj) return false;
+  return true;
+}
+
 export class VoidCircuitBreaker {
-  /**
-   * @param {object} [options]
-   * @param {number} [options.failureThreshold=5]
-   * @param {number} [options.resetTimeoutMs=10000]
-   */
   constructor(options = {}) {
     this.failureThreshold = options.failureThreshold ?? 5;
     this.resetTimeoutMs = options.resetTimeoutMs ?? 10_000;
@@ -61,7 +57,7 @@ export class VoidCircuitBreaker {
       }
       return false;
     }
-    return true; // HALF_OPEN probe
+    return true;
   }
 
   recordSuccess() {
@@ -78,67 +74,103 @@ export class VoidCircuitBreaker {
   }
 }
 
-/**
- * High-performance HTTP/2 client with session pooling, `MAX_CONCURRENT_STREAMS` awareness,
- * automatic `GOAWAY` recovery, `PING` health checks, retries, and response decompression.
- */
 export class VoidH2Client extends EventEmitter {
-  /**
-   * @param {string|URL} origin - Target origin (e.g., `https://localhost:8443` or `http://127.0.0.1:8080`).
-   * @param {object} [options]
-   * @param {'standard'|'highThroughput'|'lowLatency'|'hardened'|'streaming'} [options.preset='standard']
-   * @param {import('../types/index.js').H2Settings} [options.settings]
-   * @param {import('../types/index.js').H2SessionOptions} [options.sessionOptions]
-   * @param {object} [options.tls] - Extra TLS connect options (`ca`, `rejectUnauthorized`, `cert`, `key`, etc.).
-   * @param {number} [options.maxConnections=4] - Maximum concurrent HTTP/2 sessions to this origin.
-   * @param {number} [options.timeout=30000] - Default request timeout in ms.
-   * @param {number} [options.retries=2] - Max retries on `REFUSED_STREAM` / `GOAWAY` / transient errors.
-   * @param {number} [options.pingInterval=30000] - Background PING keep-alive interval in ms (0 to disable).
-   * @param {Record<string, string>} [options.headers] - Default headers sent with every request.
-   */
   constructor(origin, options = {}) {
     super();
     this.origin = new URL(origin).origin;
+    this._url = new URL(this.origin);
+    const isFastest = Boolean(
+      options.fastest ||
+      options.preset === 'fastest' ||
+      options.preset === 'voidFastest' ||
+      config._fastestDefault
+    );
     const { settings, session } = resolveH2Config(
-      options.preset ?? 'standard',
+      options.preset ?? (isFastest ? 'fastest' : 'standard'),
       options.settings,
       options.sessionOptions
     );
+    this._fastest = isFastest;
     this.settings = settings;
     this.sessionOptions = session;
     this.tls = options.tls ?? {};
-    this.maxConnections = options.maxConnections ?? 4;
+    this.maxConnections = options.maxConnections ?? (isFastest ? 1 : 4);
     this.loadBalance = options.loadBalance ?? 'leastLoaded';
     this._rrIndex = 0;
-    this.timeout = options.timeout ?? 30_000;
-    this.retries = options.retries ?? 2;
+    this.timeout = options.timeout ?? (isFastest ? 0 : 30_000);
+    this.retries = options.retries ?? (isFastest ? 0 : 2);
     this.dedupe = options.dedupe ?? false;
     this.hedgeAfterMs = options.hedgeAfterMs ?? 0;
-    this.pingInterval = options.pingInterval ?? 30_000;
-    this.defaultHeaders = {
-      'accept-encoding': 'br, gzip, deflate',
-      'user-agent': 'voidh2/1.0 (voidsociety)',
-      ...options.headers
-    };
+    this.pingInterval = options.pingInterval ?? (isFastest ? 0 : 30_000);
+    this.defaultHeaders = isFastest && !options.headers
+      ? { 'user-agent': 'voidh2/1.0' }
+      : {
+          'accept-encoding': 'br, gzip, deflate',
+          'user-agent': 'voidh2/1.0 (voidsociety)',
+          ...options.headers
+        };
+    if (options.preset === 'chrome' || options.preset === 'browser' || options.preset === 'voidBrowser') {
+      if (!options.headers?.['user-agent'] && !options.headers?.['User-Agent']) {
+        delete this.defaultHeaders['user-agent'];
+      }
+    }
 
     this.circuitBreaker = options.circuitBreaker
       ? new VoidCircuitBreaker(typeof options.circuitBreaker === 'object' ? options.circuitBreaker : {})
       : null;
 
-    /** @type {Array<{ session: import('node:http2').ClientHttp2Session, activeStreams: number, draining: boolean, pingTimer: NodeJS.Timeout|null }>} */
     this._pool = [];
     this._closed = false;
     this._stats = { requests: 0, failures: 0, deduped: 0, hedged: 0 };
-    /** @type {Map<string, Promise<VoidResponse>>} */
     this._inflight = new Map();
+    this._fastTplCache = new Map();
+  }
+
+  enableFastest() {
+    this._fastest = true;
+    this.loadBalance = 'leastLoaded';
+    this.timeout = 0;
+    this.retries = 0;
+    this.pingInterval = 0;
+    return this;
   }
 
   _createSessionEntry() {
-    const session = http2.connect(this.origin, {
-      settings: this.settings,
-      ...this.sessionOptions,
-      ...this.tls
-    });
+    const isHttps = this._url.protocol === 'https:';
+    const host = this._url.hostname;
+    const port = Number(this._url.port) || (isHttps ? 443 : 80);
+
+    let socket;
+    if (isHttps) {
+      const { cipherProfile, ciphers, servername, ...restTls } = this.tls;
+      const profile = cipherProfile
+        ? (VOID_CIPHER_PROFILES[cipherProfile] ?? VOID_CIPHER_PROFILES.fastmode)
+        : null;
+
+      const tlsOpts = {
+        host,
+        port,
+        ALPNProtocols: restTls.ALPNProtocols ?? profile?.ALPNProtocols ?? ['h2'],
+        ...(profile ? {
+          minVersion: profile.minVersion,
+          ...(profile.maxVersion ? { maxVersion: profile.maxVersion } : {}),
+          ciphers: profile.ciphers(),
+          ecdhCurve: profile.ecdhCurve ?? 'auto'
+        } : {}),
+        ...(ciphers ? { ciphers: resolveVoidCiphers(ciphers) } : {}),
+        ...restTls
+      };
+      if (servername !== undefined) {
+        tlsOpts.servername = servername;
+      } else if (!net.isIP(host)) {
+        tlsOpts.servername = host;
+      }
+      socket = tls.connect(tlsOpts);
+    } else {
+      socket = net.connect({ host, port });
+    }
+
+    const session = new VoidClientSession(socket, this.settings, this.sessionOptions);
 
     const entry = {
       session,
@@ -182,10 +214,6 @@ export class VoidH2Client extends EventEmitter {
     return entry;
   }
 
-  /**
-   * Pre-warms `count` HTTP/2 sessions in parallel so the first requests incur zero handshake latency.
-   * @param {number} [count=this.maxConnections]
-   */
   async warmup(count = this.maxConnections) {
     const target = Math.min(this.maxConnections, Math.max(1, count));
     const needed = target - this._pool.length;
@@ -208,45 +236,52 @@ export class VoidH2Client extends EventEmitter {
       throw new VoidH2Error('VoidH2Client is closed', { code: 'CLIENT_CLOSED' });
     }
 
-    const active = [];
-    for (const entry of this._pool) {
+    const pool = this._pool;
+    const len = pool.length;
+    let activeCount = 0;
+    let best = null;
+
+    if (this.loadBalance === 'roundRobin') {
+      if (len < this.maxConnections) {
+        return this._createSessionEntry();
+      }
+      const start = this._rrIndex;
+      for (let i = 0; i < len; i++) {
+        const entry = pool[(start + i) % len];
+        const s = entry.session;
+        if (entry.draining || s.destroyed || s.closed) continue;
+        const limit = s.remoteSettings?.maxConcurrentStreams ?? 100;
+        if (entry.activeStreams < limit) {
+          this._rrIndex = (start + i + 1) >>> 0;
+          return entry;
+        }
+      }
+    }
+
+    for (let i = 0; i < len; i++) {
+      const entry = pool[i];
       const s = entry.session;
       if (entry.draining || s.destroyed || s.closed) continue;
       const limit = s.remoteSettings?.maxConcurrentStreams ?? 100;
       if (entry.activeStreams < limit) {
-        active.push(entry);
+        activeCount += 1;
+        if (best === null || entry.activeStreams < best.activeStreams) {
+          best = entry;
+        }
       }
     }
 
-    // If all existing sessions are busy and we have room, scale out a new session
-    if (
-      this._pool.length < this.maxConnections &&
-      (active.length === 0 || active.every((e) => e.activeStreams > 0))
-    ) {
+    if (len < this.maxConnections && activeCount === 0) {
       return this._createSessionEntry();
     }
 
-    if (active.length > 0) {
-      if (this.loadBalance === 'roundRobin') {
-        const picked = active[this._rrIndex % active.length];
-        this._rrIndex = (this._rrIndex + 1) >>> 0;
-        return picked;
-      }
-      // leastLoaded
-      let best = active[0];
-      for (let i = 1; i < active.length; i++) {
-        if (active[i].activeStreams < best.activeStreams) best = active[i];
-      }
+    if (best !== null) {
       return best;
     }
 
     return this._createSessionEntry();
   }
 
-  /**
-   * Sends a PING frame on an active session and returns the round-trip time in milliseconds.
-   * @returns {Promise<number>}
-   */
   ping() {
     const entry = this._acquireSessionEntry();
     return new Promise((resolve, reject) => {
@@ -257,21 +292,83 @@ export class VoidH2Client extends EventEmitter {
     });
   }
 
-  /**
-   * Opens a raw `ClientHttp2Stream` for custom streaming or Server-Sent Events consumption.
-   * @param {object} options
-   * @param {string} [options.path='/']
-   * @param {string} [options.method='GET']
-   * @param {Record<string, string|number|string[]>} [options.headers]
-   * @param {{ weight?: number, parent?: number, exclusive?: boolean }} [options.priority]
-   */
   openStream(options = {}) {
     const entry = this._acquireSessionEntry();
+    const prepared = options.prepared;
+    if (prepared) {
+      let bodyOverride;
+      if (options.body !== undefined) {
+        if (options.body === null) {
+          bodyOverride = null;
+        } else if (Buffer.isBuffer(options.body)) {
+          bodyOverride = options.body;
+        } else if (options.body instanceof Uint8Array) {
+          bodyOverride = Buffer.from(options.body.buffer, options.body.byteOffset, options.body.byteLength);
+        } else if (typeof options.body === 'object') {
+          bodyOverride = Buffer.from(JSON.stringify(options.body), 'utf8');
+        } else {
+          bodyOverride = Buffer.from(String(options.body), 'utf8');
+        }
+      }
+      const entry = this._acquireSessionEntry();
+      if (this._fastest && timeoutMs === 0 && !options.signal && !prepared.indexed) {
+        return new Promise((resolve, reject) => {
+          entry.activeStreams += 1;
+          let doneCalled = false;
+          entry.session._fastPreparedFastest(prepared, bodyOverride, (err, resHeaders, rawBody) => {
+            if (doneCalled) return;
+            doneCalled = true;
+            entry.activeStreams = Math.max(0, entry.activeStreams - 1);
+            if (err) {
+              reject(err);
+              return;
+            }
+            const status = Number(resHeaders[constants.HTTP2_HEADER_STATUS] ?? 200);
+            const enc = resHeaders['content-encoding'];
+            if (!enc || enc === 'identity' || rawBody.length === 0) {
+              resolve(new VoidResponse(status, resHeaders, rawBody));
+              return;
+            }
+            decompressBuffer(rawBody, enc).then(
+              (body) => resolve(new VoidResponse(status, resHeaders, body)),
+              reject
+            );
+          });
+        });
+      }
+      return new Promise((resolve, reject) => {
+        entry.activeStreams += 1;
+        let doneCalled = false;
+        entry.session._fastPrepared(prepared, bodyOverride, timeoutMs, options.signal, (err, resHeaders, rawBody) => {
+          if (doneCalled) return;
+          doneCalled = true;
+          entry.activeStreams = Math.max(0, entry.activeStreams - 1);
+          if (err) {
+            reject(err);
+            return;
+          }
+          const status = Number(resHeaders[constants.HTTP2_HEADER_STATUS] ?? 200);
+          const enc = resHeaders['content-encoding'];
+          if (!enc || enc === 'identity' || rawBody.length === 0) {
+            resolve(new VoidResponse(status, resHeaders, rawBody));
+            return;
+          }
+          decompressBuffer(rawBody, enc).then(
+            (body) => resolve(new VoidResponse(status, resHeaders, body)),
+            reject
+          );
+        });
+      });
+    }
+
     const method = (options.method ?? 'GET').toUpperCase();
     const path = options.path ?? '/';
 
+    const scheme = this._url.protocol === 'https:' ? 'https' : 'http';
     const reqHeaders = {
       [constants.HTTP2_HEADER_METHOD]: method,
+      [constants.HTTP2_HEADER_AUTHORITY]: this._url.host,
+      [constants.HTTP2_HEADER_SCHEME]: scheme,
       [constants.HTTP2_HEADER_PATH]: path,
       ...this.defaultHeaders,
       ...options.headers
@@ -291,22 +388,105 @@ export class VoidH2Client extends EventEmitter {
     return stream;
   }
 
-  /**
-   * Performs an HTTP/2 request with automatic retries, decompression, and timeout handling.
-   *
-   * @param {object} options
-   * @param {string} [options.path='/']
-   * @param {string} [options.method='GET']
-   * @param {Record<string, string|number|string[]>} [options.headers]
-   * @param {string|Buffer|Uint8Array|object|null} [options.body]
-   * @param {number} [options.timeout]
-   * @param {AbortSignal} [options.signal]
-   * @param {number} [options.retries]
-   * @param {{ weight?: number, parent?: number, exclusive?: boolean }} [options.priority]
-   * @param {(headers: object) => void} [options.onEarlyHints]
-   * @param {(stream: import('node:http2').ClientHttp2Stream, headers: object) => void} [options.onPush]
-   */
-  async request(options = {}) {
+  prepare(spec = {}) {
+    const method = (spec.method ?? 'GET').toUpperCase();
+    const path = spec.path ?? '/';
+    const scheme = spec.scheme ?? (this._url.protocol === 'https:' ? 'https' : 'http');
+    const authority = spec.authority ?? this._url.host;
+    return new VoidHpackTemplate({
+      method,
+      path,
+      scheme,
+      authority,
+      headers: {
+        ...this.defaultHeaders,
+        ...spec.headers
+      },
+      body: spec.body,
+      huffman: spec.huffman,
+      indexed: spec.indexed,
+      sensitive: spec.sensitive,
+      count: spec.count
+    });
+  }
+
+  sendPrepared(prepared, options) {
+    if (this._fastest && (options === undefined || isEmptyObject(options)) && !this.circuitBreaker && !this.dedupe && this.hedgeAfterMs === 0 && this.retries === 0) {
+      return this._sendFastPrepared(prepared, undefined);
+    }
+    return this.request({
+      ...options,
+      method: prepared.method,
+      path: prepared.path,
+      prepared
+    });
+  }
+
+  _getFastTemplate(method, path) {
+    const key = `${method}\0${path}`;
+    let tpl = this._fastTplCache.get(key);
+    if (tpl === undefined) {
+      if (this._fastTplCache.size >= 512) {
+        const oldest = this._fastTplCache.keys().next().value;
+        if (oldest !== undefined) this._fastTplCache.delete(oldest);
+      }
+      tpl = this.prepare({ method, path });
+      this._fastTplCache.set(key, tpl);
+    }
+    return tpl;
+  }
+
+  _sendFastPrepared(prepared, bodyOverride) {
+    const entry = this._acquireSessionEntry();
+    return new Promise((resolve, reject) => {
+      entry.activeStreams += 1;
+      let doneCalled = false;
+      entry.session._fastPreparedFastest(prepared, bodyOverride, (err, resHeaders, rawBody) => {
+        if (doneCalled) return;
+        doneCalled = true;
+        entry.activeStreams = Math.max(0, entry.activeStreams - 1);
+        if (err) {
+          reject(err);
+          return;
+        }
+        const status = Number(resHeaders[constants.HTTP2_HEADER_STATUS] ?? 200);
+        const enc = resHeaders['content-encoding'];
+        if (!enc || enc === 'identity' || rawBody.length === 0) {
+          resolve(new VoidResponse(status, resHeaders, rawBody));
+          return;
+        }
+        decompressBuffer(rawBody, enc).then(
+          (body) => resolve(new VoidResponse(status, resHeaders, body)),
+          reject
+        );
+      });
+    });
+  }
+
+  _fastGet(path = '/') {
+    this._stats.requests += 1;
+    const tpl = this._getFastTemplate('GET', path);
+    return this._sendFastPrepared(tpl, undefined);
+  }
+
+  request(options = {}) {
+    if (
+      this._fastest &&
+      !this.circuitBreaker &&
+      !this.dedupe &&
+      !options.dedupe &&
+      this.hedgeAfterMs === 0 &&
+      !options.hedgeAfterMs &&
+      this.retries === 0 &&
+      !options.retries
+    ) {
+      this._stats.requests += 1;
+      return this._executeOnce(options);
+    }
+    return this._requestSlow(options);
+  }
+
+  async _requestSlow(options = {}) {
     if (this.circuitBreaker && !this.circuitBreaker.canExecute()) {
       throw new VoidH2Error(`VoidCircuitBreaker is OPEN for ${this.origin}`, {
         code: 'CIRCUIT_OPEN',
@@ -314,7 +494,7 @@ export class VoidH2Client extends EventEmitter {
       });
     }
 
-    const method = (options.method ?? 'GET').toUpperCase();
+    const method = (options.method ?? options.prepared?.method ?? 'GET').toUpperCase();
     const shouldDedupe = (options.dedupe ?? this.dedupe) && (method === 'GET' || method === 'HEAD') && !options.responseType && !options.stream;
 
     if (shouldDedupe) {
@@ -336,7 +516,7 @@ export class VoidH2Client extends EventEmitter {
 
   async _dispatchRequest(options, method) {
     this._stats.requests += 1;
-    const maxRetries = options.retries ?? (IDEMPOTENT_METHODS.has(method) ? this.retries : 0);
+    const maxRetries = options.retries ?? (IDEMPOTENT_METHODS.has(method) ? this.retries : 1);
     const hedgeMs = options.hedgeAfterMs ?? this.hedgeAfterMs;
 
     let lastError;
@@ -352,11 +532,15 @@ export class VoidH2Client extends EventEmitter {
         return res;
       } catch (err) {
         lastError = err;
-        const retryable =
+        const guaranteedUnprocessed =
           err?.http2Code === constants.NGHTTP2_REFUSED_STREAM ||
-          err?.code === 'ERR_HTTP2_GOAWAY_SESSION' ||
-          err?.code === 'ERR_HTTP2_SESSION_ERROR' ||
-          err?.code === 'ECONNRESET';
+          err?.code === 'ERR_HTTP2_GOAWAY_SESSION';
+        const retryable =
+          guaranteedUnprocessed ||
+          (IDEMPOTENT_METHODS.has(method) && (
+            err?.code === 'ERR_HTTP2_SESSION_ERROR' ||
+            err?.code === 'ECONNRESET'
+          ));
 
         if (!retryable || attempt === maxRetries || options.signal?.aborted) {
           this._stats.failures += 1;
@@ -423,9 +607,6 @@ export class VoidH2Client extends EventEmitter {
     });
   }
 
-  /**
-   * Returns live client pool and circuit-breaker telemetry.
-   */
   stats() {
     return {
       origin: this.origin,
@@ -440,31 +621,120 @@ export class VoidH2Client extends EventEmitter {
   }
 
   _executeOnce(options) {
+    const timeoutMs = options.timeout ?? this.timeout;
+    const prepared = options.prepared;
+    if (prepared && !options.responseType && !options.stream && !options.onPush && !options.onEarlyHints) {
+      let bodyOverride;
+      if (options.body !== undefined) {
+        if (options.body === null) {
+          bodyOverride = null;
+        } else if (Buffer.isBuffer(options.body)) {
+          bodyOverride = options.body;
+        } else if (options.body instanceof Uint8Array) {
+          bodyOverride = Buffer.from(options.body.buffer, options.body.byteOffset, options.body.byteLength);
+        } else if (typeof options.body === 'object') {
+          bodyOverride = Buffer.from(JSON.stringify(options.body), 'utf8');
+        } else {
+          bodyOverride = Buffer.from(String(options.body), 'utf8');
+        }
+      }
+      const entry = this._acquireSessionEntry();
+      if (this._fastest && timeoutMs === 0 && !options.signal && !prepared.indexed) {
+        return new Promise((resolve, reject) => {
+          entry.activeStreams += 1;
+          let doneCalled = false;
+          entry.session._fastPreparedFastest(prepared, bodyOverride, (err, resHeaders, rawBody) => {
+            if (doneCalled) return;
+            doneCalled = true;
+            entry.activeStreams = Math.max(0, entry.activeStreams - 1);
+            if (err) {
+              reject(err);
+              return;
+            }
+            const status = Number(resHeaders[constants.HTTP2_HEADER_STATUS] ?? 200);
+            const enc = resHeaders['content-encoding'];
+            if (!enc || enc === 'identity' || rawBody.length === 0) {
+              resolve(new VoidResponse(status, resHeaders, rawBody));
+              return;
+            }
+            decompressBuffer(rawBody, enc).then(
+              (body) => resolve(new VoidResponse(status, resHeaders, body)),
+              reject
+            );
+          });
+        });
+      }
+      return new Promise((resolve, reject) => {
+        entry.activeStreams += 1;
+        let doneCalled = false;
+        entry.session._fastPrepared(prepared, bodyOverride, timeoutMs, options.signal, (err, resHeaders, rawBody) => {
+          if (doneCalled) return;
+          doneCalled = true;
+          entry.activeStreams = Math.max(0, entry.activeStreams - 1);
+          if (err) {
+            reject(err);
+            return;
+          }
+          const status = Number(resHeaders[constants.HTTP2_HEADER_STATUS] ?? 200);
+          const enc = resHeaders['content-encoding'];
+          if (!enc || enc === 'identity' || rawBody.length === 0) {
+            resolve(new VoidResponse(status, resHeaders, rawBody));
+            return;
+          }
+          decompressBuffer(rawBody, enc).then(
+            (body) => resolve(new VoidResponse(status, resHeaders, body)),
+            reject
+          );
+        });
+      });
+    }
+
     const method = (options.method ?? 'GET').toUpperCase();
     const path = options.path ?? '/';
-    const timeoutMs = options.timeout ?? this.timeout;
-
-    let payload = null;
     const hasCustomHeaders = options.headers !== undefined;
     const hasBody = options.body !== undefined && options.body !== null;
 
+    if (
+      this._fastest &&
+      !hasCustomHeaders &&
+      !hasBody &&
+      timeoutMs === 0 &&
+      !options.signal &&
+      !options.responseType &&
+      !options.stream &&
+      !options.onPush &&
+      !options.onEarlyHints
+    ) {
+      const tpl = this._getFastTemplate(method, path);
+      return this._sendFastPrepared(tpl, undefined);
+    }
+
+    let payload = null;
+
+    const scheme = this._url.protocol === 'https:' ? 'https' : 'http';
     let reqHeaders;
     if (!hasCustomHeaders && !hasBody) {
       reqHeaders = {
         [constants.HTTP2_HEADER_METHOD]: method,
+        [constants.HTTP2_HEADER_AUTHORITY]: this._url.host,
+        [constants.HTTP2_HEADER_SCHEME]: scheme,
         [constants.HTTP2_HEADER_PATH]: path,
         ...this.defaultHeaders
       };
     } else {
       reqHeaders = {
         [constants.HTTP2_HEADER_METHOD]: method,
+        [constants.HTTP2_HEADER_AUTHORITY]: this._url.host,
+        [constants.HTTP2_HEADER_SCHEME]: scheme,
         [constants.HTTP2_HEADER_PATH]: path,
         ...this.defaultHeaders,
         ...options.headers
       };
       if (hasBody) {
-        if (Buffer.isBuffer(options.body) || options.body instanceof Uint8Array) {
-          payload = Buffer.from(options.body);
+        if (Buffer.isBuffer(options.body)) {
+          payload = options.body;
+        } else if (options.body instanceof Uint8Array) {
+          payload = Buffer.from(options.body.buffer, options.body.byteOffset, options.body.byteLength);
         } else if (typeof options.body === 'object') {
           payload = Buffer.from(JSON.stringify(options.body), 'utf8');
           if (!reqHeaders['content-type']) reqHeaders['content-type'] = 'application/json';
@@ -476,6 +746,33 @@ export class VoidH2Client extends EventEmitter {
     }
 
     const entry = this._acquireSessionEntry();
+    const isStreamMode = options.responseType === 'stream' || options.stream === true;
+
+    if (!isStreamMode && !options.onPush && !options.onEarlyHints && typeof entry.session._fastRequest === 'function') {
+      return new Promise((resolve, reject) => {
+        entry.activeStreams += 1;
+        let doneCalled = false;
+        entry.session._fastRequest(reqHeaders, payload, timeoutMs, options.signal, (err, resHeaders, rawBody) => {
+          if (doneCalled) return;
+          doneCalled = true;
+          entry.activeStreams = Math.max(0, entry.activeStreams - 1);
+          if (err) {
+            reject(err);
+            return;
+          }
+          const status = Number(resHeaders[constants.HTTP2_HEADER_STATUS] ?? 200);
+          const enc = resHeaders['content-encoding'];
+          if (!enc || enc === 'identity' || rawBody.length === 0) {
+            resolve(new VoidResponse(status, resHeaders, rawBody));
+            return;
+          }
+          decompressBuffer(rawBody, enc).then(
+            (body) => resolve(new VoidResponse(status, resHeaders, body)),
+            reject
+          );
+        });
+      });
+    }
 
     return new Promise((resolve, reject) => {
       let settled = false;
@@ -491,7 +788,8 @@ export class VoidH2Client extends EventEmitter {
       };
 
       entry.activeStreams += 1;
-      const stream = entry.session.request(reqHeaders);
+      const streamHasBody = payload !== null && payload.length > 0;
+      const stream = entry.session.request(reqHeaders, { endStream: !streamHasBody });
 
       if (options.priority && typeof stream.priority === 'function') {
         stream.priority(options.priority);
@@ -529,7 +827,6 @@ export class VoidH2Client extends EventEmitter {
       }
 
       let resHeaders = {};
-      const isStreamMode = options.responseType === 'stream' || options.stream === true;
       const chunks = isStreamMode ? null : [];
 
       if (options.onEarlyHints) {
@@ -578,7 +875,7 @@ export class VoidH2Client extends EventEmitter {
           chunks.length = 0;
 
           const enc = resHeaders['content-encoding'];
-          if (!enc || enc === 'identity') {
+          if (!enc || enc === 'identity' || rawBody.length === 0) {
             finalize(rawBody);
             return;
           }
@@ -603,25 +900,24 @@ export class VoidH2Client extends EventEmitter {
         }
       });
 
-      if (payload && payload.length > 0) {
+      if (streamHasBody) {
         stream.end(payload);
-      } else {
-        stream.end();
       }
     });
   }
 
-  get(path, opts = {}) { return this.request({ ...opts, method: 'GET', path }); }
+  get(path, opts) {
+    if (opts === undefined && this._fastest && !this.circuitBreaker && !this.dedupe && this.hedgeAfterMs === 0 && this.retries === 0) {
+      return this._fastGet(path);
+    }
+    return this.request({ ...opts, method: 'GET', path });
+  }
   head(path, opts = {}) { return this.request({ ...opts, method: 'HEAD', path }); }
   delete(path, opts = {}) { return this.request({ ...opts, method: 'DELETE', path }); }
   post(path, body, opts = {}) { return this.request({ ...opts, method: 'POST', path, body }); }
   put(path, body, opts = {}) { return this.request({ ...opts, method: 'PUT', path, body }); }
   patch(path, body, opts = {}) { return this.request({ ...opts, method: 'PATCH', path, body }); }
 
-  /**
-   * Gracefully closes all pooled HTTP/2 sessions.
-   * @returns {Promise<void>}
-   */
   async close() {
     this._closed = true;
     await Promise.all(
@@ -641,25 +937,12 @@ export class VoidH2Client extends EventEmitter {
   }
 }
 
-/**
- * Multi-origin HTTP/2 connection pool manager.
- */
 export class VoidH2Pool {
-  /**
-   * @param {ConstructorParameters<typeof VoidH2Client>[1]} [defaultOptions={}]
-   */
   constructor(defaultOptions = {}) {
     this.defaultOptions = defaultOptions;
-    /** @type {Map<string, VoidH2Client>} */
     this.clients = new Map();
   }
 
-  /**
-   * Returns (or creates) a pooled `VoidH2Client` for the given origin.
-   * @param {string|URL} originOrUrl
-   * @param {ConstructorParameters<typeof VoidH2Client>[1]} [overrides]
-   * @returns {VoidH2Client}
-   */
   for(originOrUrl, overrides) {
     const origin = new URL(originOrUrl).origin;
     let client = this.clients.get(origin);
@@ -670,11 +953,6 @@ export class VoidH2Pool {
     return client;
   }
 
-  /**
-   * Sends a request to a full URL using the appropriate pooled origin client.
-   * @param {string|URL} url
-   * @param {Parameters<VoidH2Client['request']>[0]} [options]
-   */
   request(url, options = {}) {
     const parsed = new URL(url);
     const client = this.for(parsed.origin);

@@ -16,6 +16,18 @@
       "types": "./types/voidh2.d.ts",
       "import": "./src/void-core.js"
     },
+    "./constants": {
+      "types": "./types/voidh2.d.ts",
+      "import": "./src/void-constants.js"
+    },
+    "./hpack": {
+      "types": "./types/voidh2.d.ts",
+      "import": "./src/void-hpack.js"
+    },
+    "./h2": {
+      "types": "./types/voidh2.d.ts",
+      "import": "./src/void-h2.js"
+    },
     "./tls": {
       "types": "./types/voidh2.d.ts",
       "import": "./src/void-tls.js"

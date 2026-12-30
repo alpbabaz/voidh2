@@ -1,6 +1,10 @@
-import http2 from 'node:http2';
+import tls from 'node:tls';
+import net from 'node:net';
+import http from 'node:http';
 import { EventEmitter } from 'node:events';
-import { resolveH2Config, validateSettings } from './void-core.js';
+import { H2Constants as constants } from './void-constants.js';
+import { VoidServerSession } from './void-h2.js';
+import { config, resolveH2Config, validateSettings } from './void-core.js';
 import { buildServerTlsOptions, createTicketKeys } from './void-tls.js';
 import { HttpError, VoidH2Error } from './void-errors.js';
 import { H2Context, Router } from './void-router.js';
@@ -8,55 +12,42 @@ import { VoidShield } from './void-shield.js';
 import { VoidTelemetry } from './void-telemetry.js';
 import { VoidAdaptiveTuner } from './void-tuner.js';
 
-const { constants } = http2;
-
-/**
- * Production-grade HTTP/2 server built on Node.js `node:http2` with full settings tuning,
- * automatic PING keep-alives, flood protection, graceful GOAWAY shutdown, and metrics.
- */
 export class VoidH2Server extends EventEmitter {
-  /**
-   * @param {object} [options]
-   * @param {'standard'|'highThroughput'|'lowLatency'|'hardened'|'streaming'} [options.preset='standard']
-   * @param {import('../types/index.js').H2Settings} [options.settings]
-   * @param {import('../types/index.js').H2SessionOptions} [options.sessionOptions]
-   * @param {object} [options.tls] - TLS options (`key`, `cert`, `pfx`, etc.). Omit for h2c cleartext.
-   * @param {boolean} [options.allowHTTP1=false] - Enable HTTP/1.1 fallback on TLS ALPN.
-   * @param {Router} [options.router] - Custom Router instance.
-   * @param {number} [options.pingInterval=30000] - Keep-alive PING interval in ms (0 to disable).
-   * @param {number} [options.pingTimeout=10000] - PING ack timeout in ms before closing dead session.
-   * @param {number} [options.idleTimeout=60000] - Idle session timeout in ms (0 to disable).
-   * @param {number} [options.requestTimeout=30000] - Per-stream request timeout in ms (0 to disable).
-   * @param {number} [options.maxBodySize=10485760] - Max request body size in bytes (10 MiB).
-   * @param {{ enabled?: boolean, threshold?: number, level?: number }} [options.compression]
-   * @param {(err: Error, ctx: H2Context) => void|Promise<void>} [options.onError]
-   */
   constructor(options = {}) {
     super();
 
+    const isFastest = Boolean(
+      options.fastest ||
+      options.preset === 'fastest' ||
+      options.preset === 'voidFastest' ||
+      config._fastestDefault
+    );
     const { settings, session } = resolveH2Config(
-      options.preset ?? 'standard',
+      options.preset ?? (isFastest ? 'fastest' : 'standard'),
       options.settings,
       options.sessionOptions
     );
 
+    this._fastest = isFastest;
+    this._skipTelemetry = options.telemetry === false || (isFastest && options.telemetry !== true);
     this.settings = settings;
     this.sessionOptions = session;
     this.isSecure = Boolean(options.tls);
     this.allowHTTP1 = Boolean(options.allowHTTP1);
     this.router = options.router ?? new Router();
-    this.pingInterval = options.pingInterval ?? 30_000;
+    this.pingInterval = options.pingInterval ?? (isFastest ? 0 : 30_000);
     this.pingTimeout = options.pingTimeout ?? 10_000;
-    this.idleTimeout = options.idleTimeout ?? 60_000;
-    this.requestTimeout = options.requestTimeout ?? 30_000;
-    this.ticketRotationInterval = options.ticketRotationInterval ?? 1_800_000; // 30 min
+    this.idleTimeout = options.idleTimeout ?? (isFastest ? 0 : 60_000);
+    this.requestTimeout = options.requestTimeout ?? (isFastest ? 0 : 30_000);
+    this.ticketRotationInterval = options.ticketRotationInterval ?? 1_800_000;
     this.maxBodySize = options.maxBodySize ?? 10 * 1024 * 1024;
-    this.compression = { enabled: true, threshold: 16384, ...options.compression };
-    this.poweredBy = options.poweredBy ?? true;
+    this.compression = { enabled: !isFastest, threshold: 16384, ...options.compression };
+    this.poweredBy = options.poweredBy ?? !isFastest;
     this.onError = options.onError;
 
     this.telemetry = new VoidTelemetry();
-    this.shield = options.shield === false
+    const shieldEnabled = options.shield === undefined ? !isFastest : Boolean(options.shield);
+    this.shield = !shieldEnabled
       ? null
       : new VoidShield(typeof options.shield === 'object' ? options.shield : {});
     this.tuner = options.adaptive
@@ -67,9 +58,7 @@ export class VoidH2Server extends EventEmitter {
       this.router.use(this.shield.middleware());
     }
 
-    /** @type {Set<import('node:http2').ServerHttp2Session>} */
     this.sessions = new Set();
-    /** @type {Map<import('node:http2').ServerHttp2Session, { pingRttMs: number|null, timer: NodeJS.Timeout|null }>} */
     this._sessionMeta = new Map();
 
     this._metrics = {
@@ -82,33 +71,31 @@ export class VoidH2Server extends EventEmitter {
       bytesOut: 0
     };
 
-    // RFC 9113 Section 8.4: A server MUST NOT send SETTINGS_ENABLE_PUSH = 1.
     const serverH2Settings = { ...this.settings };
     if (serverH2Settings.enablePush === true) {
       delete serverH2Settings.enablePush;
     }
-
-    const serverOptions = {
-      settings: serverH2Settings,
-      ...this.sessionOptions,
-      allowHTTP1: this.allowHTTP1
-    };
+    this._serverH2Settings = serverH2Settings;
+    this._http1Server = null;
 
     if (this.isSecure) {
       const tlsOpts = buildServerTlsOptions(options.tls, this.allowHTTP1);
-      this.raw = http2.createSecureServer({ ...tlsOpts, ...serverOptions });
+      if (this.allowHTTP1) {
+        this._http1Server = http.createServer();
+      }
+      this.raw = tls.createServer(tlsOpts);
       if (this.ticketRotationInterval > 0 && typeof this.raw.setTicketKeys === 'function') {
         this._ticketTimer = setInterval(() => {
           try {
             this.raw.setTicketKeys(createTicketKeys());
           } catch {
-            // ignore if server closing
+
           }
         }, this.ticketRotationInterval);
         this._ticketTimer.unref?.();
       }
     } else {
-      this.raw = http2.createServer(serverOptions);
+      this.raw = net.createServer();
     }
 
     this._onBytesIn = (n) => { this._metrics.bytesIn += n; };
@@ -117,7 +104,6 @@ export class VoidH2Server extends EventEmitter {
     this._bindServerEvents();
   }
 
-  // Convenience router delegation
   use(...args) { this.router.use(...args); return this; }
   group(...args) { this.router.group(...args); return this; }
   get(...args) { this.router.get(...args); return this; }
@@ -131,88 +117,30 @@ export class VoidH2Server extends EventEmitter {
   all(...args) { this.router.all(...args); return this; }
 
   _bindServerEvents() {
-    this.raw.on('session', (session) => {
-      this.sessions.add(session);
-      this._metrics.activeSessions = this.sessions.size;
-      this._metrics.totalSessions += 1;
-
-      const meta = { pingRttMs: null, timer: null };
-      this._sessionMeta.set(session, meta);
-
-      if (this.shield) {
-        this.shield.attachSession(session, (reason) => {
-          this.emit('shieldTrip', { reason, session });
-        });
-      }
-
-      if (this.idleTimeout > 0) {
-        session.setTimeout(this.idleTimeout, () => {
-          if (!session.destroyed) {
-            session.goaway(constants.NGHTTP2_NO_ERROR);
-            session.close();
-          }
-        });
-      }
-
-      if (this.pingInterval > 0) {
-        meta.timer = setInterval(() => {
-          if (session.destroyed || session.closed) return;
-          let timedOut = false;
-          const pingTimer = setTimeout(() => {
-            timedOut = true;
-            if (!session.destroyed) {
-              session.destroy(
-                new VoidH2Error('HTTP/2 PING timeout', {
-                  code: 'PING_TIMEOUT',
-                  http2Code: constants.NGHTTP2_SETTINGS_TIMEOUT
-                })
-              );
-            }
-          }, this.pingTimeout);
-          pingTimer.unref?.();
-
-          try {
-            session.ping((err, duration) => {
-              clearTimeout(pingTimer);
-              if (timedOut || err) return;
-              meta.pingRttMs = duration;
-              this.emit('ping', { duration, session });
-            });
-          } catch {
-            clearTimeout(pingTimer);
-          }
-        }, this.pingInterval);
-        meta.timer.unref?.();
-      }
-
-      session.on('error', (err) => {
-        this._metrics.totalErrors += 1;
-        this.emit('sessionError', err, session);
-      });
-
-      session.on('goaway', (errorCode, lastStreamID, opaqueData) => {
-        this.emit('goaway', { errorCode, lastStreamID, opaqueData, session });
-      });
-
-      session.on('close', () => {
-        if (meta.timer) clearInterval(meta.timer);
-        this._sessionMeta.delete(session);
-        this.sessions.delete(session);
-        this._metrics.activeSessions = this.sessions.size;
-      });
-
-      this.emit('session', session);
-    });
-
-    this.raw.on('stream', (stream, headers) => {
-      this._handleStream(stream, headers);
-    });
-
-    if (this.allowHTTP1) {
-      this.raw.on('request', (req, res) => {
-        if (req.httpVersionMajor < 2) {
-          this._handleHttp1Request(req, res);
+    if (this.isSecure) {
+      this.raw.on('secureConnection', (tlsSocket) => {
+        if (this.allowHTTP1 && tlsSocket.alpnProtocol && tlsSocket.alpnProtocol !== 'h2') {
+          this._http1Server.emit('connection', tlsSocket);
+          return;
         }
+        const session = new VoidServerSession(tlsSocket, this._serverH2Settings, this.sessionOptions);
+        this._attachSession(session);
+      });
+
+      this.raw.on('tlsClientError', (err) => {
+        this._metrics.totalErrors += 1;
+        this.emit('tlsError', err);
+      });
+
+      if (this._http1Server) {
+        this._http1Server.on('request', (req, res) => {
+          this._handleHttp1Request(req, res);
+        });
+      }
+    } else {
+      this.raw.on('connection', (socket) => {
+        const session = new VoidServerSession(socket, this._serverH2Settings, this.sessionOptions);
+        this._attachSession(session);
       });
     }
 
@@ -220,6 +148,87 @@ export class VoidH2Server extends EventEmitter {
       this._metrics.totalErrors += 1;
       this.emit('error', err);
     });
+  }
+
+  _attachSession(session) {
+    this.sessions.add(session);
+    this._metrics.activeSessions = this.sessions.size;
+    this._metrics.totalSessions += 1;
+
+    const meta = { pingRttMs: null, timer: null };
+    this._sessionMeta.set(session, meta);
+
+    if (this.shield) {
+      this.shield.attachSession(session, (reason) => {
+        this.emit('shieldTrip', { reason, session });
+      });
+    }
+
+    if (this.idleTimeout > 0) {
+      session.setTimeout(this.idleTimeout, () => {
+        if (!session.destroyed) {
+          session.goaway(constants.NGHTTP2_NO_ERROR);
+          session.close();
+        }
+      });
+    }
+
+    if (this.pingInterval > 0) {
+      meta.timer = setInterval(() => {
+        if (session.destroyed || session.closed) return;
+        let timedOut = false;
+        const pingTimer = setTimeout(() => {
+          timedOut = true;
+          if (!session.destroyed) {
+            session.destroy(
+              new VoidH2Error('HTTP/2 PING timeout', {
+                code: 'PING_TIMEOUT',
+                http2Code: constants.NGHTTP2_SETTINGS_TIMEOUT
+              })
+            );
+          }
+        }, this.pingTimeout);
+        pingTimer.unref?.();
+
+        try {
+          session.ping((err, duration) => {
+            clearTimeout(pingTimer);
+            if (timedOut || err) return;
+            meta.pingRttMs = duration;
+            this.emit('ping', { duration, session });
+          });
+        } catch {
+          clearTimeout(pingTimer);
+        }
+      }, this.pingInterval);
+      meta.timer.unref?.();
+    }
+
+    session.on('stream', (stream, headers) => {
+      this._handleStream(stream, headers);
+    });
+
+    if (this._fastest && !this.shield && this.requestTimeout === 0 && this._skipTelemetry) {
+      session._fastServerHandler = (stream, headers) => this._handleStreamFast(stream, headers);
+    }
+
+    session.on('error', (err) => {
+      this._metrics.totalErrors += 1;
+      this.emit('sessionError', err, session);
+    });
+
+    session.on('goaway', (errorCode, lastStreamID, opaqueData) => {
+      this.emit('goaway', { errorCode, lastStreamID, opaqueData, session });
+    });
+
+    session.on('close', () => {
+      if (meta.timer) clearInterval(meta.timer);
+      this._sessionMeta.delete(session);
+      this.sessions.delete(session);
+      this._metrics.activeSessions = this.sessions.size;
+    });
+
+    this.emit('session', session);
   }
 
   _handleHttp1Request(req, res) {
@@ -235,7 +244,6 @@ export class VoidH2Server extends EventEmitter {
       [constants.HTTP2_HEADER_SCHEME]: this.isSecure ? 'https' : 'http'
     };
 
-    // Lightweight HTTP/1.1 -> ServerHttp2Stream adapter for unified VoidRouter dispatch
     const adapterStream = {
       session: null,
       pushAllowed: false,
@@ -297,8 +305,72 @@ export class VoidH2Server extends EventEmitter {
     }
   }
 
+  enableFastest() {
+    this._fastest = true;
+    this._skipTelemetry = true;
+    this.pingInterval = 0;
+    this.idleTimeout = 0;
+    this.requestTimeout = 0;
+    this.poweredBy = false;
+    this.compression.enabled = false;
+    this.shield = null;
+    for (const session of this.sessions) {
+      session._fastServerHandler = (stream, headers) => this._handleStreamFast(stream, headers);
+    }
+    return this;
+  }
+
+  _handleStreamFast(stream, headers) {
+    this._metrics.activeStreams += 1;
+    this._metrics.totalRequests += 1;
+
+    const ctx = new H2Context({
+      stream,
+      headers,
+      compression: this.compression,
+      maxBodySize: this.maxBodySize,
+      poweredBy: this.poweredBy
+    });
+
+    stream._onFastFinalize = () => {
+      this._metrics.activeStreams = Math.max(0, this._metrics.activeStreams - 1);
+      ctx._release();
+    };
+
+    try {
+      const result = this.router.handle(ctx);
+      if (result && typeof result.then === 'function') {
+        result.then(() => {
+          if (!ctx._responded && !stream.destroyed && !stream.closed) {
+            ctx.send('', 204);
+          }
+        }, (err) => {
+          this._metrics.totalErrors += 1;
+          if (this.onError) {
+            Promise.resolve(this.onError(err, ctx)).catch(() => {});
+          } else {
+            this._defaultErrorHandler(err, ctx);
+          }
+        });
+      } else if (!ctx._responded && !stream.destroyed && !stream.closed) {
+        ctx.send('', 204);
+      }
+    } catch (err) {
+      this._metrics.totalErrors += 1;
+      if (this.onError) {
+        Promise.resolve(this.onError(err, ctx)).catch(() => {});
+      } else {
+        this._defaultErrorHandler(err, ctx);
+      }
+    }
+  }
+
   _handleStream(stream, headers) {
-    const startAt = performance.now();
+    if (this._fastest && this._skipTelemetry && this.requestTimeout === 0) {
+      this._handleStreamFast(stream, headers);
+      return;
+    }
+    const startAt = this._skipTelemetry ? 0 : performance.now();
     this._metrics.activeStreams += 1;
     this._metrics.totalRequests += 1;
 
@@ -308,8 +380,8 @@ export class VoidH2Server extends EventEmitter {
       compression: this.compression,
       maxBodySize: this.maxBodySize,
       poweredBy: this.poweredBy,
-      onBytesIn: this._onBytesIn,
-      onBytesOut: this._onBytesOut
+      onBytesIn: this._skipTelemetry ? undefined : this._onBytesIn,
+      onBytesOut: this._skipTelemetry ? undefined : this._onBytesOut
     });
 
     if (this.requestTimeout > 0) {
@@ -322,7 +394,7 @@ export class VoidH2Server extends EventEmitter {
 
     stream.on('close', () => {
       this._metrics.activeStreams = Math.max(0, this._metrics.activeStreams - 1);
-      this.telemetry.record(performance.now() - startAt);
+      if (!this._skipTelemetry) this.telemetry.record(performance.now() - startAt);
       ctx._release();
     });
 
@@ -376,10 +448,6 @@ export class VoidH2Server extends EventEmitter {
     }
   }
 
-  /**
-   * Dynamically updates HTTP/2 SETTINGS on the server and all active sessions.
-   * @param {import('../types/index.js').H2Settings} newSettings
-   */
   updateSettings(newSettings) {
     const validated = validateSettings(newSettings);
     this.settings = { ...this.settings, ...validated };
@@ -395,9 +463,6 @@ export class VoidH2Server extends EventEmitter {
     return this.settings;
   }
 
-  /**
-   * Returns a live snapshot of server connection, stream, and throughput metrics.
-   */
   metrics() {
     const rtts = [];
     for (const meta of this._sessionMeta.values()) {
@@ -415,9 +480,6 @@ export class VoidH2Server extends EventEmitter {
     };
   }
 
-  /**
-   * Returns a structured health status for load balancers and Kubernetes probes.
-   */
   health() {
     const m = this.metrics();
     const rssMb = Number((process.memoryUsage().rss / 1048576).toFixed(2));
@@ -435,12 +497,6 @@ export class VoidH2Server extends EventEmitter {
     };
   }
 
-  /**
-   * Starts listening on the given port and host.
-   * @param {number} [port=0]
-   * @param {string} [host='127.0.0.1']
-   * @returns {Promise<{ port: number, address: string, family: string }>}
-   */
   listen(port = 0, host = '127.0.0.1') {
     return new Promise((resolve, reject) => {
       const onErr = (err) => reject(err);
@@ -456,13 +512,6 @@ export class VoidH2Server extends EventEmitter {
     });
   }
 
-  /**
-   * Gracefully shuts down the server: stops accepting new connections, sends `GOAWAY`
-   * (`NGHTTP2_NO_ERROR`) to active sessions, and waits for streams to drain before closing.
-   *
-   * @param {number} [timeoutMs=5000]
-   * @returns {Promise<void>}
-   */
   close(timeoutMs = 5000) {
     this.tuner?.stop();
     if (this._ticketTimer) {
@@ -485,6 +534,7 @@ export class VoidH2Server extends EventEmitter {
       }, timeoutMs);
       forceTimer.unref?.();
 
+      this._http1Server?.close();
       this.raw.close(() => {
         clearTimeout(forceTimer);
         this.emit('close');
@@ -494,10 +544,6 @@ export class VoidH2Server extends EventEmitter {
   }
 }
 
-/**
- * Creates a new VoidH2Server instance.
- * @param {ConstructorParameters<typeof VoidH2Server>[0]} [options]
- */
 export function createServer(options) {
   return new VoidH2Server(options);
 }
