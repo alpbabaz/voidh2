@@ -1,0 +1,37 @@
+name: Sync voidh2 from npm
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Sync latest release from npm registry
+        run: node scripts/sync-from-npm.mjs
+
+      - name: Commit and push if updated
+        run: |
+          if [ -n "$(git status --porcelain)" ]; then
+            VERSION=$(node -p "require('./package.json').version")
+            git config user.name "voidh2-bot"
+            git config user.email "bot@v0idsociety.dev"
+            git add src types package.json README.md CHANGELOG.md LICENSE
+            git commit -m "chore(sync): sync voidh2 v${VERSION} from npm"
+            git push
+          else
+            echo "No changes from npm."
+          fi

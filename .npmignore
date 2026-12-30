@@ -1,4 +1,5 @@
 test/
+scripts/
 .git/
 .github/
 *.tgz
