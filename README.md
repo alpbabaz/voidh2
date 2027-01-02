@@ -144,7 +144,62 @@ wire.fire(batch);
 wire.close();
 ```
 
-### 4. Multi-Core Clustering (`VoidCluster` & `VoidHardware`)
+### 4. Maximum-Throughput Mode (`config.fastest`)
+
+`config.fastest` switches servers, clients, and `VoidWire` instances into a zero-copy, zero-overhead fast path (8 MiB stream window, 32 MiB connection window, 128 KiB max frame size, 512 KB ping-pong TX slabs, bounded HPACK header block decoding cache, single-socket HTTP/2 multiplexing, and no per-request timers/telemetry/shield overhead):
+
+```js
+import { config, VoidServer, VoidClient, VoidWire } from 'voidh2';
+
+// Pass fastest config options (with optional overrides)
+const server = new VoidServer(config.fastest({ tls }));
+const client = new VoidClient('https://127.0.0.1:8443', config.fastest({
+  tls: { rejectUnauthorized: false, servername: 'localhost' }
+}));
+const wire = new VoidWire(config.fastest({
+  host: '127.0.0.1',
+  port: 8443,
+  servername: 'localhost',
+  rejectUnauthorized: false
+}));
+
+// Or enable on an existing instance
+config.fastest(server);
+
+// Or enable globally for all newly created instances
+config.fastest(true);
+```
+
+### 5. Pre-HPACK Templates (`VoidHpack.prepare` & `clone` / `setEncoded`)
+
+Pre-encode static request headers into HPACK `Buffer`s once at startup and clone or selectively update only individual headers without re-encoding static fields:
+
+```js
+import { VoidHpack } from 'voidh2';
+
+const base = VoidHpack.prepare({
+  method: 'PATCH',
+  path: '/api/v9/guilds/123/vanity-url',
+  authority: 'example.com',
+  headers: {
+    authorization: 'token',
+    'x-auth-token': 'initial',
+    'content-type': 'application/json'
+  }
+});
+
+// Inherits pre-encoded HPACK Buffers from `base` without re-encoding static headers
+const reqTpl = base.clone({ body: JSON.stringify({ code: 'void' }) });
+
+// Encode a dynamic header once and reuse its HPACK Buffer across cloned templates
+base.set('x-auth-token', 'rotated');
+const encodedToken = base.getEncoded('x-auth-token');
+reqTpl.setEncoded('x-auth-token', encodedToken, 'rotated');
+
+wire.fire(reqTpl);
+```
+
+### 6. Multi-Core Clustering (`VoidCluster` & `VoidHardware`)
 
 ```js
 import { VoidCluster, VoidHardware, VoidShield, VoidServer } from 'voidh2';
@@ -174,6 +229,7 @@ await cluster.start(async () => {
 |---|---|---|
 | `default` | `voidStandard`, `standard` | Balanced defaults for general APIs and web services |
 | `fast` | `voidHyper`, `highThroughput` | Expanded flow-control windows (2 MiB) and high concurrency (2048 streams) |
+| `fastest` | `voidFastest` | Extreme throughput profile (8 MiB window, 4096 streams, zero-copy TX, minimal overhead) |
 | `lowlatency` | `voidZeroLatency`, `lowLatency` | Tuned for responsive, low-latency multiplexed RPCs |
 | `strict` | `voidFortress`, `hardened` | Tight limits, aligned padding, and strict header validation for public edges |
 | `stream` | `voidStream`, `streaming` | Large stream buffers (4 MiB) and `enableConnectProtocol: true` |

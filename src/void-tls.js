@@ -1,5 +1,8 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns';
+import net from 'node:net';
 import os from 'node:os';
+import tls from 'node:tls';
 import { VoidH2Error } from './void-errors.js';
 
 export const VOID_CIPHER_MAP = Object.freeze({
@@ -68,12 +71,178 @@ const VOID_TLS12_FAST_ORDER = [
   VOID_CIPHERS.VOID_TLS12_RSA_AES256_GCM
 ];
 
+const SHARED_CONTEXT_CACHE = new Map();
+const DNS_CACHE = new Map();
+const DNS_INFLIGHT = new Map();
+const VERIFIED_ENDPOINTS = new Map();
+const DNS_TTL_MS = 30_000;
+
+export function getVerifiedEndpoint(host, port) {
+  if (net.isIP(host) !== 0) return null;
+  const entry = VERIFIED_ENDPOINTS.get(`${host}:${port}`);
+  if (entry === undefined) return null;
+  if (entry.expiresAt <= Date.now()) {
+    VERIFIED_ENDPOINTS.delete(`${host}:${port}`);
+    return null;
+  }
+  return entry;
+}
+
+export function recordVerifiedEndpoint(host, port, address, family) {
+  if (!host || !address || net.isIP(host) !== 0) return;
+  const key = `${host}:${port}`;
+  if (VERIFIED_ENDPOINTS.size >= 512 && !VERIFIED_ENDPOINTS.has(key)) {
+    const oldest = VERIFIED_ENDPOINTS.keys().next().value;
+    if (oldest !== undefined) VERIFIED_ENDPOINTS.delete(oldest);
+  }
+  const fam = typeof family === 'string' ? (family === 'IPv6' ? 6 : 4) : (family || (address.includes(':') ? 6 : 4));
+  VERIFIED_ENDPOINTS.set(key, { address, family: fam, expiresAt: Date.now() + DNS_TTL_MS });
+  const cached = DNS_CACHE.get(host);
+  if (cached !== undefined && cached.first.address !== address) {
+    const item = { address, family: fam };
+    cached.first = item;
+    cached.all = [item, ...cached.all.filter((x) => x.address !== address)];
+  }
+}
+
+export function clearVerifiedEndpoint(host, port) {
+  VERIFIED_ENDPOINTS.delete(`${host}:${port}`);
+}
+
+export function getSharedClientContext(opts = {}) {
+  if (
+    opts.secureContext ||
+    opts.pskCallback ||
+    opts.key ||
+    opts.cert ||
+    opts.pfx ||
+    opts.ca ||
+    opts.crl
+  ) {
+    return opts.secureContext ?? null;
+  }
+  const key = `${opts.minVersion ?? ''}|${opts.maxVersion ?? ''}|${opts.ciphers ?? ''}|${opts.ecdhCurve ?? ''}|${opts.sigalgs ?? ''}|${opts.sessionTimeout ?? ''}`;
+  let ctx = SHARED_CONTEXT_CACHE.get(key);
+  if (ctx === undefined) {
+    ctx = tls.createSecureContext({
+      ...(opts.minVersion ? { minVersion: opts.minVersion } : {}),
+      ...(opts.maxVersion ? { maxVersion: opts.maxVersion } : {}),
+      ...(opts.ciphers ? { ciphers: opts.ciphers } : {}),
+      ...(opts.ecdhCurve ? { ecdhCurve: opts.ecdhCurve } : {}),
+      ...(opts.sigalgs ? { sigalgs: opts.sigalgs } : {}),
+      ...(opts.sessionTimeout !== undefined ? { sessionTimeout: opts.sessionTimeout } : {})
+    });
+    if (SHARED_CONTEXT_CACHE.size >= 64) {
+      const oldest = SHARED_CONTEXT_CACHE.keys().next().value;
+      if (oldest !== undefined) SHARED_CONTEXT_CACHE.delete(oldest);
+    }
+    SHARED_CONTEXT_CACHE.set(key, ctx);
+  }
+  return ctx;
+}
+
+export function lookupCachedHost(hostname, options, callback) {
+  if (typeof options === 'function') {
+    callback = options;
+    options = {};
+  }
+  const ipVer = net.isIP(hostname);
+  if (ipVer !== 0) {
+    if (options && options.all) {
+      callback(null, [{ address: hostname, family: ipVer }]);
+    } else {
+      callback(null, hostname, ipVer);
+    }
+    return;
+  }
+
+  const now = Date.now();
+  const cached = DNS_CACHE.get(hostname);
+  if (cached !== undefined && cached.expiresAt > now) {
+    if (options && options.all) {
+      callback(null, cached.all);
+    } else {
+      callback(null, cached.first.address, cached.first.family);
+    }
+    return;
+  }
+
+  const deliver = (err, addrs) => {
+    if (err || !addrs || addrs.length === 0) {
+      callback(err ?? new Error(`DNS lookup returned no addresses for ${hostname}`));
+      return;
+    }
+    if (options && options.all) {
+      callback(null, addrs);
+    } else {
+      callback(null, addrs[0].address, addrs[0].family);
+    }
+  };
+
+  let pending = DNS_INFLIGHT.get(hostname);
+  if (pending !== undefined) {
+    pending.push(deliver);
+    return;
+  }
+  pending = [deliver];
+  DNS_INFLIGHT.set(hostname, pending);
+
+  dns.lookup(hostname, { all: true }, (err, addrs) => {
+    const waiters = DNS_INFLIGHT.get(hostname);
+    DNS_INFLIGHT.delete(hostname);
+    if (!err && Array.isArray(addrs) && addrs.length > 0) {
+      if (DNS_CACHE.size >= 512) {
+        const oldest = DNS_CACHE.keys().next().value;
+        if (oldest !== undefined) DNS_CACHE.delete(oldest);
+      }
+      DNS_CACHE.set(hostname, {
+        all: addrs,
+        first: addrs[0],
+        expiresAt: Date.now() + DNS_TTL_MS
+      });
+    }
+    if (waiters) {
+      for (let i = 0; i < waiters.length; i++) {
+        waiters[i](err, addrs);
+      }
+    }
+  });
+}
+
 export const VOID_DEFAULT_CIPHERS = resolveVoidCiphers([
   ...VOID_TLS13_AES_ORDER,
   ...VOID_TLS12_FAST_ORDER
 ]);
 
 export const H2_CIPHERS = VOID_DEFAULT_CIPHERS;
+
+const FASTMODE_CIPHERS = resolveVoidCiphers([
+  ...(detectCpuCipherPriority() === 'aes-first' ? VOID_TLS13_AES_ORDER : VOID_TLS13_CHACHA_ORDER),
+  ...VOID_TLS12_FAST_ORDER
+]);
+const STRICT_CIPHERS = resolveVoidCiphers([
+  VOID_CIPHERS.VOID_TLS13_AES256_AEAD,
+  VOID_CIPHERS.VOID_TLS13_CHACHA20_AEAD
+]);
+const CHACHA_CIPHERS = resolveVoidCiphers([...VOID_TLS13_CHACHA_ORDER, ...VOID_TLS12_FAST_ORDER]);
+const COMPAT_CIPHERS = resolveVoidCiphers([...VOID_TLS13_AES_ORDER, ...VOID_TLS12_FAST_ORDER]);
+const CHROME_CIPHERS = resolveVoidCiphers([
+  VOID_CIPHERS.VOID_TLS13_AES128_AEAD,
+  VOID_CIPHERS.VOID_TLS13_AES256_AEAD,
+  VOID_CIPHERS.VOID_TLS13_CHACHA20_AEAD,
+  VOID_CIPHERS.VOID_TLS12_ECDSA_AES128_GCM,
+  VOID_CIPHERS.VOID_TLS12_RSA_AES128_GCM,
+  VOID_CIPHERS.VOID_TLS12_ECDSA_CHACHA20,
+  VOID_CIPHERS.VOID_TLS12_RSA_CHACHA20,
+  VOID_CIPHERS.VOID_TLS12_ECDSA_AES256_GCM,
+  VOID_CIPHERS.VOID_TLS12_RSA_AES256_GCM,
+  'ECDHE-RSA-AES128-SHA',
+  'ECDHE-RSA-AES256-SHA',
+  'AES128-GCM-SHA256',
+  'AES256-GCM-SHA384',
+  'AES128-SHA',
+  'AES256-SHA'
+]);
 
 const PROFILE_FASTMODE = Object.freeze({
   name: 'fastmode',
@@ -83,7 +252,7 @@ const PROFILE_FASTMODE = Object.freeze({
     const order = detectCpuCipherPriority() === 'aes-first' ? VOID_TLS13_AES_ORDER : VOID_TLS13_CHACHA_ORDER;
     return [...order, ...VOID_TLS12_FAST_ORDER];
   },
-  ciphers() { return resolveVoidCiphers(this.voidCiphers()); },
+  ciphers() { return FASTMODE_CIPHERS; },
   ecdhCurve: VOID_ECDH_CURVES,
   honorCipherOrder: true,
   sessionTimeout: 300
@@ -97,7 +266,7 @@ const PROFILE_STRICT = Object.freeze({
     VOID_CIPHERS.VOID_TLS13_AES256_AEAD,
     VOID_CIPHERS.VOID_TLS13_CHACHA20_AEAD
   ],
-  ciphers() { return resolveVoidCiphers(this.voidCiphers()); },
+  ciphers() { return STRICT_CIPHERS; },
   ecdhCurve: 'X25519:secp384r1',
   honorCipherOrder: true,
   sessionTimeout: 120
@@ -108,7 +277,7 @@ const PROFILE_CHACHA = Object.freeze({
   minVersion: 'TLSv1.2',
   maxVersion: 'TLSv1.3',
   voidCiphers: () => [...VOID_TLS13_CHACHA_ORDER, ...VOID_TLS12_FAST_ORDER],
-  ciphers() { return resolveVoidCiphers(this.voidCiphers()); },
+  ciphers() { return CHACHA_CIPHERS; },
   ecdhCurve: 'X25519:prime256v1',
   honorCipherOrder: true,
   sessionTimeout: 300
@@ -118,7 +287,7 @@ const PROFILE_COMPAT = Object.freeze({
   name: 'compat',
   minVersion: 'TLSv1.2',
   voidCiphers: () => [...VOID_TLS13_AES_ORDER, ...VOID_TLS12_FAST_ORDER],
-  ciphers() { return resolveVoidCiphers(this.voidCiphers()); },
+  ciphers() { return COMPAT_CIPHERS; },
   ecdhCurve: 'auto',
   honorCipherOrder: true,
   sessionTimeout: 300
@@ -145,7 +314,7 @@ const PROFILE_CHROME = Object.freeze({
     'AES128-SHA',
     'AES256-SHA'
   ],
-  ciphers() { return resolveVoidCiphers(this.voidCiphers()); },
+  ciphers() { return CHROME_CIPHERS; },
   ecdhCurve: 'auto',
   ALPNProtocols: ['h2'],
   honorCipherOrder: false,
@@ -373,6 +542,8 @@ export const VoidTLS = Object.freeze({
   ECDH_CURVES: VOID_ECDH_CURVES,
   resolveCiphers: resolveVoidCiphers,
   detectCpuPriority: detectCpuCipherPriority,
+  getSharedClientContext,
+  lookupCachedHost,
   createTicketKeys,
   createSelfSignedCert,
   buildServerOptions: buildServerTlsOptions,

@@ -44,6 +44,15 @@ export class VoidH2Server extends EventEmitter {
     this.compression = { enabled: !isFastest, threshold: 16384, ...options.compression };
     this.poweredBy = options.poweredBy ?? !isFastest;
     this.onError = options.onError;
+    this._serviceHandler = typeof options.service === 'function' ? options.service : null;
+    this._ctxPool = [];
+    this._ctxOpts = {
+      stream: null,
+      headers: null,
+      compression: this.compression,
+      maxBodySize: this.maxBodySize,
+      poweredBy: this.poweredBy
+    };
 
     this.telemetry = new VoidTelemetry();
     const shieldEnabled = options.shield === undefined ? !isFastest : Boolean(options.shield);
@@ -305,6 +314,11 @@ export class VoidH2Server extends EventEmitter {
     }
   }
 
+  service(handler) {
+    this._serviceHandler = handler;
+    return this;
+  }
+
   enableFastest() {
     this._fastest = true;
     this._skipTelemetry = true;
@@ -313,6 +327,7 @@ export class VoidH2Server extends EventEmitter {
     this.requestTimeout = 0;
     this.poweredBy = false;
     this.compression.enabled = false;
+    this._ctxOpts.poweredBy = false;
     this.shield = null;
     for (const session of this.sessions) {
       session._fastServerHandler = (stream, headers) => this._handleStreamFast(stream, headers);
@@ -320,47 +335,88 @@ export class VoidH2Server extends EventEmitter {
     return this;
   }
 
+  _acquireCtx(stream, headers) {
+    const pool = this._ctxPool;
+    if (pool.length > 0) {
+      const ctx = pool.pop();
+      this._ctxOpts.stream = stream;
+      this._ctxOpts.headers = headers;
+      return ctx._reset(this._ctxOpts);
+    }
+    this._ctxOpts.stream = stream;
+    this._ctxOpts.headers = headers;
+    return new H2Context(this._ctxOpts);
+  }
+
+  _recycleCtx(ctx, stream) {
+    ctx._release();
+    ctx.stream = null;
+    ctx.session = null;
+    ctx.headers = null;
+    if (stream) stream.session._recycleStream(stream);
+    if (this._ctxPool.length < 256) {
+      this._ctxPool.push(ctx);
+    }
+  }
+
   _handleStreamFast(stream, headers) {
     this._metrics.activeStreams += 1;
     this._metrics.totalRequests += 1;
 
-    const ctx = new H2Context({
-      stream,
-      headers,
-      compression: this.compression,
-      maxBodySize: this.maxBodySize,
-      poweredBy: this.poweredBy
-    });
+    const ctx = this._acquireCtx(stream, headers);
+    ctx._inHandler = true;
+    ctx._streamFinalized = false;
 
     stream._onFastFinalize = () => {
       this._metrics.activeStreams = Math.max(0, this._metrics.activeStreams - 1);
-      ctx._release();
+      ctx._streamFinalized = true;
+      if (!ctx._inHandler) {
+        this._recycleCtx(ctx, stream);
+      }
     };
 
     try {
-      const result = this.router.handle(ctx);
+      const result = this._serviceHandler !== null ? this._serviceHandler(ctx) : this.router.handle(ctx);
       if (result && typeof result.then === 'function') {
         result.then(() => {
+          ctx._inHandler = false;
           if (!ctx._responded && !stream.destroyed && !stream.closed) {
             ctx.send('', 204);
           }
+          if (ctx._streamFinalized) {
+            this._recycleCtx(ctx, stream);
+          }
         }, (err) => {
+          ctx._inHandler = false;
           this._metrics.totalErrors += 1;
           if (this.onError) {
-            Promise.resolve(this.onError(err, ctx)).catch(() => {});
+            Promise.resolve(this.onError(err, ctx)).catch(() => {}).finally(() => {
+              if (ctx._streamFinalized) this._recycleCtx(ctx, stream);
+            });
           } else {
             this._defaultErrorHandler(err, ctx);
+            if (ctx._streamFinalized) this._recycleCtx(ctx, stream);
           }
         });
-      } else if (!ctx._responded && !stream.destroyed && !stream.closed) {
-        ctx.send('', 204);
+      } else {
+        ctx._inHandler = false;
+        if (!ctx._responded && !stream.destroyed && !stream.closed) {
+          ctx.send('', 204);
+        }
+        if (ctx._streamFinalized) {
+          this._recycleCtx(ctx, stream);
+        }
       }
     } catch (err) {
+      ctx._inHandler = false;
       this._metrics.totalErrors += 1;
       if (this.onError) {
-        Promise.resolve(this.onError(err, ctx)).catch(() => {});
+        Promise.resolve(this.onError(err, ctx)).catch(() => {}).finally(() => {
+          if (ctx._streamFinalized) this._recycleCtx(ctx, stream);
+        });
       } else {
         this._defaultErrorHandler(err, ctx);
+        if (ctx._streamFinalized) this._recycleCtx(ctx, stream);
       }
     }
   }
@@ -413,7 +469,7 @@ export class VoidH2Server extends EventEmitter {
     };
 
     try {
-      const result = this.router.handle(ctx);
+      const result = this._serviceHandler !== null ? this._serviceHandler(ctx) : this.router.handle(ctx);
       if (result && typeof result.then === 'function') {
         result.then(() => {
           if (!ctx._responded && !stream.destroyed && !stream.closed) {
@@ -546,6 +602,14 @@ export class VoidH2Server extends EventEmitter {
 
 export function createServer(options) {
   return new VoidH2Server(options);
+}
+
+export function createService(handler, options = {}) {
+  return new VoidH2Server({
+    ...config.fastest(),
+    ...options,
+    service: handler
+  });
 }
 
 export const VoidServer = VoidH2Server;

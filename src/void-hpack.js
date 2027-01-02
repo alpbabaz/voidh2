@@ -233,12 +233,13 @@ const DEC_SCRATCH = Buffer.allocUnsafe(65536);
 const ENC_SCRATCH = Buffer.allocUnsafe(65536);
 const STR_SCRATCH = Buffer.allocUnsafe(16384);
 
-export function huffmanDecodeTo(src, dst) {
+export function huffmanDecodeSliceTo(src, start, len, dst) {
   let outLen = 0;
   let state = 0;
   const tbl = HUFFMAN_NIBBLE;
+  const end = start + len;
 
-  for (let i = 0; i < src.length; i++) {
+  for (let i = start; i < end; i++) {
     const byte = src[i];
 
     const hi = tbl[(state << 4) | (byte >>> 4)];
@@ -274,10 +275,14 @@ export function huffmanDecodeTo(src, dst) {
   return outLen;
 }
 
+export function huffmanDecodeTo(src, dst) {
+  return huffmanDecodeSliceTo(src, 0, src.length, dst);
+}
+
 export function huffmanDecode(src) {
   const needed = src.length * 2;
   const dst = needed <= DEC_SCRATCH.length ? DEC_SCRATCH : Buffer.allocUnsafe(needed);
-  const outLen = huffmanDecodeTo(src, dst);
+  const outLen = huffmanDecodeSliceTo(src, 0, src.length, dst);
   return Buffer.from(dst.subarray(0, outLen));
 }
 
@@ -287,6 +292,64 @@ export function huffmanEncodedLength(buf, len = buf.length) {
     totalBits += HUFFMAN_LEN[buf[i]];
   }
   return (totalBits + 7) >>> 3;
+}
+
+function huffmanAsciiLength(str, len) {
+  let totalBits = 0;
+  for (let i = 0; i < len; i++) {
+    const ch = str.charCodeAt(i);
+    if (ch > 0x7f) return -1;
+    totalBits += HUFFMAN_LEN[ch];
+  }
+  return (totalBits + 7) >>> 3;
+}
+
+function huffmanEncodeAsciiInto(str, len, dst, dstOffset) {
+  let pos = dstOffset;
+  let acc = 0;
+  let accBits = 0;
+
+  for (let i = 0; i < len; i++) {
+    const ch = str.charCodeAt(i);
+    const code = HUFFMAN_CODE[ch];
+    const clen = HUFFMAN_LEN[ch];
+
+    if (clen <= 24) {
+      acc = (acc << clen) | code;
+      accBits += clen;
+      while (accBits >= 8) {
+        accBits -= 8;
+        dst[pos++] = (acc >>> accBits) & 0xff;
+      }
+      if (accBits === 0) acc = 0;
+      else acc &= (1 << accBits) - 1;
+    } else {
+      const hiLen = clen - 16;
+      acc = (acc << hiLen) | (code >>> 16);
+      accBits += hiLen;
+      while (accBits >= 8) {
+        accBits -= 8;
+        dst[pos++] = (acc >>> accBits) & 0xff;
+      }
+      acc &= (1 << accBits) - 1;
+
+      acc = (acc << 16) | (code & 0xffff);
+      accBits += 16;
+      while (accBits >= 8) {
+        accBits -= 8;
+        dst[pos++] = (acc >>> accBits) & 0xff;
+      }
+      if (accBits === 0) acc = 0;
+      else acc &= (1 << accBits) - 1;
+    }
+  }
+
+  if (accBits > 0) {
+    const padBits = 8 - accBits;
+    dst[pos++] = ((acc << padBits) | ((1 << padBits) - 1)) & 0xff;
+  }
+
+  return pos - dstOffset;
 }
 
 export function huffmanEncodeInto(src, srcLen, dst, dstOffset) {
@@ -375,7 +438,10 @@ export function encodeHpackInt(prefixBits, tagBits, value) {
   return Buffer.from(out);
 }
 
-export function decodeHpackInt(buf, offset, prefixBits) {
+let _intVal = 0;
+let _intNext = 0;
+
+function readHpackIntInto(buf, offset, prefixBits) {
   if (offset >= buf.length) {
     throw new VoidH2Error('Unexpected end of HPACK integer', {
       code: 'HPACK_DECODE_ERROR',
@@ -385,7 +451,9 @@ export function decodeHpackInt(buf, offset, prefixBits) {
   const mask = (1 << prefixBits) - 1;
   let value = buf[offset++] & mask;
   if (value < mask) {
-    return { value, nextOffset: offset };
+    _intVal = value;
+    _intNext = offset;
+    return;
   }
   let m = 0;
   while (offset < buf.length) {
@@ -398,7 +466,9 @@ export function decodeHpackInt(buf, offset, prefixBits) {
       });
     }
     if ((b & 0x80) === 0) {
-      return { value, nextOffset: offset };
+      _intVal = value;
+      _intNext = offset;
+      return;
     }
     m += 7;
     if (m > 28) {
@@ -414,7 +484,15 @@ export function decodeHpackInt(buf, offset, prefixBits) {
   });
 }
 
-function decodeHpackString(buf, offset) {
+export function decodeHpackInt(buf, offset, prefixBits) {
+  readHpackIntInto(buf, offset, prefixBits);
+  return { value: _intVal, nextOffset: _intNext };
+}
+
+let _strText = '';
+let _strNext = 0;
+
+function readHpackStringInto(buf, offset) {
   if (offset >= buf.length) {
     throw new VoidH2Error('Unexpected end of HPACK string', {
       code: 'HPACK_DECODE_ERROR',
@@ -422,47 +500,87 @@ function decodeHpackString(buf, offset) {
     });
   }
   const isHuffman = (buf[offset] & 0x80) !== 0;
-  const { value: len, nextOffset } = decodeHpackInt(buf, offset, 7);
-  if (nextOffset + len > buf.length) {
+  readHpackIntInto(buf, offset, 7);
+  const len = _intVal;
+  const nextOffset = _intNext;
+  const endOffset = nextOffset + len;
+  if (endOffset > buf.length) {
     throw new VoidH2Error('Truncated HPACK string', {
       code: 'HPACK_DECODE_ERROR',
       http2Code: H2Constants.NGHTTP2_COMPRESSION_ERROR
     });
   }
-  const endOffset = nextOffset + len;
   if (!isHuffman) {
-    return { text: buf.toString('utf8', nextOffset, endOffset), nextOffset: endOffset };
+    _strText = buf.toString('utf8', nextOffset, endOffset);
+    _strNext = endOffset;
+    return;
   }
-  const slice = buf.subarray(nextOffset, endOffset);
   const dst = len * 2 <= DEC_SCRATCH.length ? DEC_SCRATCH : Buffer.allocUnsafe(len * 2);
-  const outLen = huffmanDecodeTo(slice, dst);
-  return { text: dst.toString('utf8', 0, outLen), nextOffset: endOffset };
+  const outLen = huffmanDecodeSliceTo(buf, nextOffset, len, dst);
+  _strText = dst.toString('utf8', 0, outLen);
+  _strNext = endOffset;
+}
+
+function decodeHpackString(buf, offset) {
+  readHpackStringInto(buf, offset);
+  return { text: _strText, nextOffset: _strNext };
 }
 
 function writeHpackString(dst, offset, str, useHuffman) {
-  const isBuf = Buffer.isBuffer(str);
-  let srcBuf;
-  let srcLen;
-  if (isBuf) {
-    srcBuf = str;
-    srcLen = str.length;
-  } else {
+  if (!Buffer.isBuffer(str)) {
     const s = String(str);
-    const maxBytes = s.length * 3;
-    srcBuf = maxBytes <= STR_SCRATCH.length ? STR_SCRATCH : Buffer.allocUnsafe(maxBytes);
-    srcLen = srcBuf.write(s, 0, 'utf8');
+    const len = s.length;
+    if (len < 2) {
+      if (len === 0) {
+        dst[offset] = 0;
+        return offset + 1;
+      }
+      const c0 = s.charCodeAt(0);
+      if (c0 <= 0x7f) {
+        dst[offset] = 1;
+        dst[offset + 1] = c0;
+        return offset + 2;
+      }
+    } else {
+      const hufLen = useHuffman ? huffmanAsciiLength(s, len) : -2;
+      if (hufLen >= 0) {
+        if (hufLen < len) {
+          offset = writeHpackInt(dst, offset, 7, 0x80, hufLen);
+          huffmanEncodeAsciiInto(s, len, dst, offset);
+          return offset + hufLen;
+        }
+        offset = writeHpackInt(dst, offset, 7, 0x00, len);
+        dst.write(s, offset, len, 'latin1');
+        return offset + len;
+      }
+    }
+    const maxBytes = len * 3;
+    const srcBuf = maxBytes <= STR_SCRATCH.length ? STR_SCRATCH : Buffer.allocUnsafe(maxBytes);
+    const srcLen = srcBuf.write(s, 0, 'utf8');
+    if (useHuffman && srcLen >= 2) {
+      const hufLen = huffmanEncodedLength(srcBuf, srcLen);
+      if (hufLen < srcLen) {
+        offset = writeHpackInt(dst, offset, 7, 0x80, hufLen);
+        huffmanEncodeInto(srcBuf, srcLen, dst, offset);
+        return offset + hufLen;
+      }
+    }
+    offset = writeHpackInt(dst, offset, 7, 0x00, srcLen);
+    srcBuf.copy(dst, offset, 0, srcLen);
+    return offset + srcLen;
   }
 
+  const srcLen = str.length;
   if (useHuffman && srcLen >= 2) {
-    const hufLen = huffmanEncodedLength(srcBuf, srcLen);
+    const hufLen = huffmanEncodedLength(str, srcLen);
     if (hufLen < srcLen) {
       offset = writeHpackInt(dst, offset, 7, 0x80, hufLen);
-      huffmanEncodeInto(srcBuf, srcLen, dst, offset);
+      huffmanEncodeInto(str, srcLen, dst, offset);
       return offset + hufLen;
     }
   }
   offset = writeHpackInt(dst, offset, 7, 0x00, srcLen);
-  srcBuf.copy(dst, offset, 0, srcLen);
+  str.copy(dst, offset, 0, srcLen);
   return offset + srcLen;
 }
 
@@ -768,6 +886,24 @@ export class HpackDecoder {
     this.maxHeaderListSize = maxHeaderListSize;
     this._blockCache = [];
     this._blockCacheCursor = 0;
+    this._cacheDisabled = false;
+    this._cacheMisses = 0;
+    this._cacheHits = 0;
+  }
+
+  reset(maxTableSize = this.protocolMaxSize, maxHeaderListSize = this.maxHeaderListSize) {
+    this.protocolMaxSize = maxTableSize;
+    this.maxHeaderListSize = maxHeaderListSize;
+    this.table._ring.length = 0;
+    this.table._head = 0;
+    this.table.size = 0;
+    this.table._seq = 0;
+    this.table.maxSize = maxTableSize;
+    this._blockCache.length = 0;
+    this._blockCacheCursor = 0;
+    this._cacheDisabled = false;
+    this._cacheMisses = 0;
+    this._cacheHits = 0;
   }
 
   setProtocolMaxSize(maxSize) {
@@ -803,12 +939,13 @@ export class HpackDecoder {
     const len = buf.length;
     const seqBefore = this.table._seq;
     const cache = this._blockCache;
-    if (len > 0 && len <= 256 && cache.length > 0) {
+    if (!this._cacheDisabled && len > 0 && len <= 256 && cache.length > 0) {
       const b0 = buf[0];
       const b1 = len > 1 ? buf[1] : 0;
       for (let i = 0; i < cache.length; i++) {
         const entry = cache[i];
         if (entry.seq === seqBefore && entry.len === len && entry.b0 === b0 && entry.b1 === b1 && entry.buf.equals(buf)) {
+          this._cacheHits += 1;
           const headers = Object.create(null);
           const pairs = entry.pairs;
           for (let j = 0; j < pairs.length; j += 2) {
@@ -817,6 +954,11 @@ export class HpackDecoder {
           }
           return headers;
         }
+      }
+      this._cacheMisses += 1;
+      if (this._cacheHits === 0 && this._cacheMisses >= 24) {
+        this._cacheDisabled = true;
+        cache.length = 0;
       }
     }
 
@@ -836,9 +978,9 @@ export class HpackDecoder {
           index = b & 0x7f;
           offset += 1;
         } else {
-          const r = decodeHpackInt(buf, offset, 7);
-          index = r.value;
-          offset = r.nextOffset;
+          readHpackIntInto(buf, offset, 7);
+          index = _intVal;
+          offset = _intNext;
         }
         if (index >= 8 && index <= 14) {
           totalSize += 42;
@@ -865,8 +1007,7 @@ export class HpackDecoder {
       } else if (b & 0x40) {
         allowTableUpdate = false;
         tableMutated = true;
-        const nextOff = this._decodeLiteralInto(buf, offset, 6);
-        offset = nextOff;
+        offset = this._decodeLiteralInto(buf, offset, 6);
         totalSize += this._dName.length + this._dVal.length + 32;
         this.table.add(this._dName, this._dVal, false);
         this._appendHeader(headers, this._dName, this._dVal);
@@ -878,8 +1019,9 @@ export class HpackDecoder {
           });
         }
         tableMutated = true;
-        const { value: newSize, nextOffset } = decodeHpackInt(buf, offset, 5);
-        offset = nextOffset;
+        readHpackIntInto(buf, offset, 5);
+        const newSize = _intVal;
+        offset = _intNext;
         if (newSize > this.protocolMaxSize) {
           throw new VoidH2Error(`HPACK dynamic table size ${newSize} exceeds limit ${this.protocolMaxSize}`, {
             code: 'HPACK_TABLE_SIZE_ERROR',
@@ -889,8 +1031,7 @@ export class HpackDecoder {
         this.table.setMaxSize(newSize);
       } else {
         allowTableUpdate = false;
-        const nextOff = this._decodeLiteralInto(buf, offset, 4);
-        offset = nextOff;
+        offset = this._decodeLiteralInto(buf, offset, 4);
         totalSize += this._dName.length + this._dVal.length + 32;
         this._appendHeader(headers, this._dName, this._dVal);
       }
@@ -903,7 +1044,7 @@ export class HpackDecoder {
       }
     }
 
-    if (!tableMutated && len > 0 && len <= 256) {
+    if (!this._cacheDisabled && !tableMutated && len > 0 && len <= 256) {
       const pairs = [];
       for (const k in headers) {
         const v = headers[k];
@@ -923,6 +1064,12 @@ export class HpackDecoder {
         cache[this._blockCacheCursor] = rec;
         this._blockCacheCursor = (this._blockCacheCursor + 1) & 15;
       }
+    } else if (!this._cacheDisabled && tableMutated) {
+      this._cacheMisses += 1;
+      if (this._cacheHits === 0 && this._cacheMisses >= 24) {
+        this._cacheDisabled = true;
+        cache.length = 0;
+      }
     }
 
     return headers;
@@ -937,21 +1084,21 @@ export class HpackDecoder {
       index = b0 & mask;
       pos = offset + 1;
     } else {
-      const r = decodeHpackInt(buf, offset, prefixBits);
-      index = r.value;
-      pos = r.nextOffset;
+      readHpackIntInto(buf, offset, prefixBits);
+      index = _intVal;
+      pos = _intNext;
     }
 
     if (index > 0) {
       this._dName = this._getIndexed(index)[0];
     } else {
-      const decodedName = decodeHpackString(buf, pos);
-      this._dName = decodedName.text;
-      pos = decodedName.nextOffset;
+      readHpackStringInto(buf, pos);
+      this._dName = _strText;
+      pos = _strNext;
     }
-    const decodedVal = decodeHpackString(buf, pos);
-    this._dVal = decodedVal.text;
-    return decodedVal.nextOffset;
+    readHpackStringInto(buf, pos);
+    this._dVal = _strText;
+    return _strNext;
   }
 
   _decodeLiteral(buf, offset, prefixBits) {
@@ -989,6 +1136,7 @@ const H2_STATUS_TABLE = {
 };
 
 const H2_PREFACE_BUF = Buffer.from('PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n', 'ascii');
+const PREFACE_CACHE = new Map();
 
 export const VoidHpack = Object.freeze({
   encodeInt: encodeHpackInt,
@@ -997,6 +1145,7 @@ export const VoidHpack = Object.freeze({
   huffmanDecode,
   huffmanEncodeInto,
   huffmanDecodeTo,
+  huffmanDecodeSliceTo,
 
   encodeStr(str) {
     const b = Buffer.isBuffer(str) ? str : Buffer.from(String(str), 'utf8');
@@ -1041,6 +1190,54 @@ export const VoidHpack = Object.freeze({
       s.writeUInt32BE(v >>> 0, 11 + i * 6);
     }
     return Buffer.concat([H2_PREFACE_BUF, s]);
+  },
+
+  getCachedPreface(isServer, settingsPairs, windowIncrement = 0) {
+    let key = (isServer ? 'S|' : 'C|') + String(windowIncrement);
+    for (let i = 0; i < settingsPairs.length; i++) {
+      key += `|${settingsPairs[i][0]}:${settingsPairs[i][1]}`;
+    }
+    let cached = PREFACE_CACHE.get(key);
+    if (cached !== undefined) return cached;
+
+    const settingsLen = settingsPairs.length * 6;
+    const prefixLen = isServer ? 0 : H2_PREFACE_BUF.length;
+    const wuLen = windowIncrement > 0 ? 13 : 0;
+    const totalLen = prefixLen + 9 + settingsLen + wuLen;
+    const buf = Buffer.allocUnsafe(totalLen);
+
+    let off = 0;
+    if (!isServer) {
+      H2_PREFACE_BUF.copy(buf, 0);
+      off = prefixLen;
+    }
+
+    buf.writeUIntBE(settingsLen, off, 3);
+    buf[off + 3] = 4;
+    buf[off + 4] = 0;
+    buf.writeUInt32BE(0, off + 5);
+    off += 9;
+    for (let i = 0; i < settingsPairs.length; i++) {
+      const [k, v] = settingsPairs[i];
+      buf.writeUInt16BE(k, off);
+      buf.writeUInt32BE(v >>> 0, off + 2);
+      off += 6;
+    }
+
+    if (wuLen > 0) {
+      buf.writeUIntBE(4, off, 3);
+      buf[off + 3] = 8;
+      buf[off + 4] = 0;
+      buf.writeUInt32BE(0, off + 5);
+      buf.writeUInt32BE(windowIncrement & 0x7fffffff, off + 9);
+    }
+
+    if (PREFACE_CACHE.size >= 64) {
+      const oldest = PREFACE_CACHE.keys().next().value;
+      if (oldest !== undefined) PREFACE_CACHE.delete(oldest);
+    }
+    PREFACE_CACHE.set(key, buf);
+    return buf;
   },
 
   decodeStatus(payload, flags) {
@@ -1102,6 +1299,10 @@ export const VoidHpack = Object.freeze({
 
   prepare(spec = {}) {
     return new VoidHpackTemplate(spec);
+  },
+
+  prepareResponse(spec = {}) {
+    return new VoidHpackResponseTemplate(spec);
   }
 });
 
@@ -1575,6 +1776,117 @@ export class VoidHpackTemplate {
   }
 }
 
+export class VoidHpackResponseTemplate {
+  constructor(spec = {}) {
+    this.status = Number(spec.status ?? 200);
+    this.huffman = spec.huffman ?? true;
+    this.indexed = spec.indexed ?? false;
+    this.sensitive = new Set((spec.sensitive ?? []).map((s) => String(s).toLowerCase()));
+    this.headers = Object.create(null);
+    this._bodyBuf = null;
+    this.hpackBlock = Buffer.alloc(0);
+    this.buffer = Buffer.alloc(0);
+    this.dataOffset = -1;
+
+    if (spec.headers) {
+      for (const [k, v] of Object.entries(spec.headers)) {
+        if (v === undefined || v === null) continue;
+        const lower = k.toLowerCase();
+        if (HOP_BY_HOP.has(lower) || lower === ':status') continue;
+        this.headers[lower] = Array.isArray(v) ? v.map(String) : String(v);
+      }
+    }
+
+    if (spec.body !== undefined && spec.body !== null) {
+      let nextBuf;
+      let isJsonObj = false;
+      if (Buffer.isBuffer(spec.body)) nextBuf = spec.body;
+      else if (spec.body instanceof Uint8Array) nextBuf = Buffer.from(spec.body.buffer, spec.body.byteOffset, spec.body.byteLength);
+      else if (typeof spec.body === 'object') {
+        nextBuf = Buffer.from(JSON.stringify(spec.body), 'utf8');
+        isJsonObj = true;
+      } else {
+        nextBuf = Buffer.from(String(spec.body), 'utf8');
+      }
+      if (isJsonObj && this.headers['content-type'] === undefined) {
+        this.headers['content-type'] = 'application/json; charset=utf-8';
+      } else if (!isJsonObj && typeof spec.body === 'string' && this.headers['content-type'] === undefined) {
+        this.headers['content-type'] = 'text/plain; charset=utf-8';
+      }
+      if (this.headers['content-length'] === undefined) {
+        this.headers['content-length'] = String(nextBuf.length);
+      }
+      this._bodyBuf = nextBuf;
+    }
+
+    this._build();
+  }
+
+  _build() {
+    const parts = [];
+    let hpackLen = 0;
+    const statusStr = String(this.status);
+    const statusPair = STATIC_PAIR_INDEX.get(`:status\0${statusStr}`);
+    const sPart = statusPair !== undefined
+      ? encodeHpackInt(7, 0x80, statusPair)
+      : encodeSingleHeaderEntry(':status', statusStr, this.huffman, false, false);
+    parts.push(sPart);
+    hpackLen += sPart.length;
+
+    for (const k in this.headers) {
+      const v = this.headers[k];
+      if (v === undefined || v === null) continue;
+      let p;
+      if (Array.isArray(v)) {
+        const sub = [];
+        const neverIdx = this.sensitive.has(k);
+        for (let i = 0; i < v.length; i++) {
+          sub.push(encodeSingleHeaderEntry(k, String(v[i]), this.huffman, this.indexed, neverIdx));
+        }
+        p = sub.length === 1 ? sub[0] : Buffer.concat(sub);
+      } else {
+        p = encodeSingleHeaderEntry(k, String(v), this.huffman, this.indexed, this.sensitive.has(k));
+      }
+      parts.push(p);
+      hpackLen += p.length;
+    }
+
+    const hasBody = this._bodyBuf !== null && this._bodyBuf.length > 0;
+    const headLen = 9 + hpackLen;
+    const totalLen = hasBody ? headLen + 9 + this._bodyBuf.length : headLen;
+    const buf = Buffer.allocUnsafe(totalLen);
+
+    buf.writeUIntBE(hpackLen, 0, 3);
+    buf[3] = 1;
+    buf[4] = hasBody ? 4 : 5;
+    buf.writeUInt32BE(1, 5);
+
+    let off = 9;
+    for (let i = 0; i < parts.length; i++) {
+      parts[i].copy(buf, off);
+      off += parts[i].length;
+    }
+
+    if (hasBody) {
+      this.dataOffset = headLen;
+      buf.writeUIntBE(this._bodyBuf.length, headLen, 3);
+      buf[headLen + 3] = 0;
+      buf[headLen + 4] = 1;
+      buf.writeUInt32BE(1, headLen + 5);
+      this._bodyBuf.copy(buf, headLen + 9);
+    } else {
+      this.dataOffset = -1;
+    }
+
+    this.hpackBlock = buf.subarray(9, headLen);
+    this.buffer = buf;
+  }
+}
+
 export function prepareHeaders(spec) {
   return new VoidHpackTemplate(spec);
+}
+
+export function prepareResponse(spec) {
+  return new VoidHpackResponseTemplate(spec);
 }

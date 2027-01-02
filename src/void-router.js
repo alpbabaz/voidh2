@@ -108,6 +108,37 @@ export class H2Context {
     this._onBytesOut = opts.onBytesOut;
     this._onBytesIn = opts.onBytesIn;
     this._bodyBuffer = null;
+    this._inHandler = false;
+    this._streamFinalized = false;
+  }
+
+  _reset(opts) {
+    this.stream = opts.stream;
+    this.session = opts.stream.session;
+    this.headers = opts.headers;
+    this.method = opts.headers[constants.HTTP2_HEADER_METHOD] ?? 'GET';
+    this.rawPath = opts.headers[constants.HTTP2_HEADER_PATH] ?? '/';
+
+    const qIdx = this.rawPath.indexOf('?');
+    this.path = qIdx === -1 ? this.rawPath : (this.rawPath.slice(0, qIdx) || '/');
+    this._rawQuery = qIdx === -1 ? '' : this.rawPath.slice(qIdx + 1);
+    this._query = null;
+    this._params = null;
+    this._state = null;
+
+    this._statusCode = 200;
+    this._resHeaders = null;
+    this._sensitiveHeaderNames = null;
+    this._responded = false;
+    this._poweredBy = opts.poweredBy ?? true;
+    this._compression = opts.compression ?? { enabled: true, threshold: 16384 };
+    this._maxBodySize = opts.maxBodySize ?? 10 * 1024 * 1024;
+    this._onBytesOut = opts.onBytesOut;
+    this._onBytesIn = opts.onBytesIn;
+    this._bodyBuffer = null;
+    this._inHandler = false;
+    this._streamFinalized = false;
+    return this;
   }
 
   get authority() {
@@ -551,6 +582,19 @@ export class H2Context {
     return this.json(payload, statusCode);
   }
 
+  sendPrepared(preRes) {
+    if (this._responded || this.stream.destroyed || this.stream.closed) return;
+    this._responded = true;
+    if (typeof this.stream.respondPrepared === 'function') {
+      this.stream.respondPrepared(preRes);
+    } else {
+      const headers = { [constants.HTTP2_HEADER_STATUS]: preRes.status, ...preRes.headers };
+      this.stream.respond(headers, { endStream: !preRes._bodyBuf || preRes._bodyBuf.length === 0 });
+      if (preRes._bodyBuf && preRes._bodyBuf.length > 0) this.stream.end(preRes._bodyBuf);
+    }
+    if (this._onBytesOut && preRes._bodyBuf) this._onBytesOut(preRes._bodyBuf.length);
+  }
+
   _release() {
     this._bodyBuffer = null;
     this._resHeaders = null;
@@ -560,7 +604,7 @@ export class H2Context {
     this._sensitiveHeaderNames = null;
   }
 
-  async text(content, statusCode) {
+  text(content, statusCode) {
     if (this._resHeaders === null && (statusCode ?? this._statusCode) === 200) {
       return this.send(String(content), 200);
     }
@@ -571,7 +615,7 @@ export class H2Context {
     return this.send(String(content), statusCode);
   }
 
-  async html(content, statusCode) {
+  html(content, statusCode) {
     if (this._resHeaders === null) this._resHeaders = {};
     if (!this._resHeaders['content-type']) {
       this._resHeaders['content-type'] = 'text/html; charset=utf-8';

@@ -4,7 +4,7 @@ import zlib from 'node:zlib';
 import { EventEmitter } from 'node:events';
 import { H2Constants as constants } from './void-constants.js';
 import { VoidClientSession } from './void-h2.js';
-import { VOID_CIPHER_PROFILES, resolveVoidCiphers } from './void-tls.js';
+import { VOID_CIPHER_PROFILES, clearVerifiedEndpoint, getSharedClientContext, getVerifiedEndpoint, lookupCachedHost, recordVerifiedEndpoint, resolveVoidCiphers } from './void-tls.js';
 import { config, resolveH2Config } from './void-core.js';
 import { VoidHpackTemplate } from './void-hpack.js';
 import { decompressBuffer } from './void-codec.js';
@@ -32,11 +32,6 @@ class VoidResponse {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function isEmptyObject(obj) {
-  for (const _ in obj) return false;
-  return true;
 }
 
 export class VoidCircuitBreaker {
@@ -121,6 +116,8 @@ export class VoidH2Client extends EventEmitter {
 
     this._pool = [];
     this._closed = false;
+    this._savedTlsSession = null;
+    this._cachedTlsBase = null;
     this._stats = { requests: 0, failures: 0, deduped: 0, hedged: 0 };
     this._inflight = new Map();
     this._fastTplCache = new Map();
@@ -142,35 +139,97 @@ export class VoidH2Client extends EventEmitter {
 
     let socket;
     if (isHttps) {
-      const { cipherProfile, ciphers, servername, ...restTls } = this.tls;
-      const profile = cipherProfile
-        ? (VOID_CIPHER_PROFILES[cipherProfile] ?? VOID_CIPHER_PROFILES.fastmode)
-        : null;
-
-      const tlsOpts = {
-        host,
-        port,
-        ALPNProtocols: restTls.ALPNProtocols ?? profile?.ALPNProtocols ?? ['h2'],
-        ...(profile ? {
-          minVersion: profile.minVersion,
-          ...(profile.maxVersion ? { maxVersion: profile.maxVersion } : {}),
-          ciphers: profile.ciphers(),
-          ecdhCurve: profile.ecdhCurve ?? 'auto'
-        } : {}),
-        ...(ciphers ? { ciphers: resolveVoidCiphers(ciphers) } : {}),
-        ...restTls
-      };
-      if (servername !== undefined) {
-        tlsOpts.servername = servername;
-      } else if (!net.isIP(host)) {
-        tlsOpts.servername = host;
+      let base = this._cachedTlsBase;
+      if (base === null) {
+        const { cipherProfile, ciphers, servername, ...restTls } = this.tls;
+        const profile = cipherProfile
+          ? (VOID_CIPHER_PROFILES[cipherProfile] ?? VOID_CIPHER_PROFILES.fastmode)
+          : null;
+        const resolvedMin = restTls.minVersion ?? profile?.minVersion;
+        const resolvedMax = restTls.maxVersion ?? profile?.maxVersion;
+        const resolvedCiphers = ciphers ? resolveVoidCiphers(ciphers) : profile?.ciphers();
+        const resolvedCurve = restTls.ecdhCurve ?? profile?.ecdhCurve ?? 'auto';
+        const resolvedALPN = restTls.ALPNProtocols ?? profile?.ALPNProtocols ?? ['h2'];
+        const sharedCtx = getSharedClientContext({
+          ...restTls,
+          minVersion: resolvedMin,
+          maxVersion: resolvedMax,
+          ciphers: resolvedCiphers,
+          ecdhCurve: resolvedCurve
+        });
+        base = {
+          host,
+          port,
+          ALPNProtocols: resolvedALPN,
+          ...(sharedCtx ? { secureContext: sharedCtx } : {}),
+          ...(resolvedMin ? { minVersion: resolvedMin } : {}),
+          ...(resolvedMax ? { maxVersion: resolvedMax } : {}),
+          ...(resolvedCiphers ? { ciphers: resolvedCiphers } : {}),
+          ...(resolvedCurve ? { ecdhCurve: resolvedCurve } : {}),
+          highWaterMark: restTls.highWaterMark ?? (this._fastest ? 262144 : 131072),
+          lookup: restTls.lookup ?? lookupCachedHost,
+          ...restTls
+        };
+        if (servername !== undefined) {
+          base.servername = servername;
+        } else if (!net.isIP(host)) {
+          base.servername = host;
+        }
+        this._cachedTlsBase = base;
       }
+
+      const verified = getVerifiedEndpoint(host, port);
+      const tlsOpts = verified !== null
+        ? {
+            ...base,
+            host: verified.address,
+            family: verified.family,
+            autoSelectFamily: false,
+            ...(this._savedTlsSession && base.session === undefined ? { session: this._savedTlsSession } : {})
+          }
+        : (this._savedTlsSession && base.session === undefined ? { ...base, session: this._savedTlsSession } : base);
+      let tcpConnected = false;
       socket = tls.connect(tlsOpts);
+      socket.once('connect', () => {
+        tcpConnected = true;
+        if (socket.remoteAddress) recordVerifiedEndpoint(host, port, socket.remoteAddress, socket.remoteFamily);
+      });
+      socket.once('error', () => {
+        if (!tcpConnected) clearVerifiedEndpoint(host, port);
+      });
+      socket.on('session', (sess) => {
+        this._savedTlsSession = sess;
+      });
     } else {
-      socket = net.connect({ host, port });
+      const verified = getVerifiedEndpoint(host, port);
+      let tcpConnected = false;
+      socket = net.connect(verified !== null
+        ? {
+            host: verified.address,
+            port,
+            family: verified.family,
+            autoSelectFamily: false,
+            highWaterMark: this._fastest ? 262144 : 131072
+          }
+        : {
+            host,
+            port,
+            highWaterMark: this._fastest ? 262144 : 131072,
+            lookup: lookupCachedHost
+          });
+      socket.once('connect', () => {
+        tcpConnected = true;
+        if (socket.remoteAddress) recordVerifiedEndpoint(host, port, socket.remoteAddress, socket.remoteFamily);
+      });
+      socket.once('error', () => {
+        if (!tcpConnected) clearVerifiedEndpoint(host, port);
+      });
     }
 
-    const session = new VoidClientSession(socket, this.settings, this.sessionOptions);
+    const sessOpts = isHttps && (this._cachedTlsBase?.ALPNProtocols?.length === 1 && this._cachedTlsBase.ALPNProtocols[0] === 'h2')
+      ? { ...this.sessionOptions, _earlyPreface: true }
+      : this.sessionOptions;
+    const session = new VoidClientSession(socket, this.settings, sessOpts);
 
     const entry = {
       session,
@@ -238,6 +297,13 @@ export class VoidH2Client extends EventEmitter {
 
     const pool = this._pool;
     const len = pool.length;
+    if (len === 1 && this.maxConnections === 1) {
+      const only = pool[0];
+      const s = only.session;
+      if (!only.draining && !s.destroyed && !s.closed && only.activeStreams < (s.remoteSettings?.maxConcurrentStreams ?? 100)) {
+        return only;
+      }
+    }
     let activeCount = 0;
     let best = null;
 
@@ -271,7 +337,7 @@ export class VoidH2Client extends EventEmitter {
       }
     }
 
-    if (len < this.maxConnections && activeCount === 0) {
+    if (len < this.maxConnections && (activeCount === 0 || (best !== null && best.activeStreams > 0))) {
       return this._createSessionEntry();
     }
 
@@ -410,8 +476,8 @@ export class VoidH2Client extends EventEmitter {
     });
   }
 
-  sendPrepared(prepared, options) {
-    if (this._fastest && (options === undefined || isEmptyObject(options)) && !this.circuitBreaker && !this.dedupe && this.hedgeAfterMs === 0 && this.retries === 0) {
+  sendPrepared(prepared, options = {}) {
+    if (this._fastest && options && Object.keys(options).length === 0 && !this.circuitBreaker && !this.dedupe && this.hedgeAfterMs === 0 && this.retries === 0) {
       return this._sendFastPrepared(prepared, undefined);
     }
     return this.request({

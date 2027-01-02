@@ -10,7 +10,9 @@ export {
   HpackEncoder,
   HpackDecoder,
   VoidHpackTemplate,
+  VoidHpackResponseTemplate,
   prepareHeaders,
+  prepareResponse,
   huffmanEncode,
   huffmanDecode,
   encodeHpackInt,
@@ -110,7 +112,8 @@ export {
 export {
   VoidH2Server,
   VoidServer,
-  createServer
+  createServer,
+  createService
 } from './void-server.js';
 
 export {

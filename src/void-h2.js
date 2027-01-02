@@ -1,13 +1,13 @@
 import { EventEmitter } from 'node:events';
 import { H2Constants, H2_FLAG, H2_FRAME, H2_PREFACE, H2_PREFACE_LEN } from './void-constants.js';
-import { HpackDecoder, HpackEncoder } from './void-hpack.js';
+import { HpackDecoder, HpackEncoder, VoidHpack } from './void-hpack.js';
 import { VoidH2Error } from './void-errors.js';
 
 const EMPTY_BUF = Buffer.alloc(0);
 const SETTINGS_ACK_FRAME = Buffer.from([0, 0, 0, H2_FRAME.SETTINGS, H2_FLAG.ACK, 0, 0, 0, 0]);
 const MAX_WINDOW_LIMIT = 0x7fffffff;
-const TX_SLAB_SIZE = 512 * 1024;
-const HDR_RING_SIZE = 4096 * 18;
+const TX_SLAB_SIZE = 65536;
+const HDR_RING_SIZE = 16384;
 
 const SETTING_NAME_TO_ID = Object.freeze({
   headerTableSize: H2Constants.NGHTTP2_SETTINGS_HEADER_TABLE_SIZE,
@@ -163,8 +163,43 @@ export class VoidH2Stream extends EventEmitter {
     this._pendingFinalCb = null;
     this._deadline = 0;
     this._timeoutCb = null;
+    this._streamPool = null;
     this._smallTimeoutTimer = null;
     this._onFastFinalize = null;
+  }
+
+  _reset(id, options = {}) {
+    this.id = id;
+    this.rstCode = 0;
+    this.writable = !options.localEnded;
+    this.readable = !options.remoteEnded;
+    this.writableEnded = Boolean(options.localEnded);
+    this.readableEnded = Boolean(options.remoteEnded);
+    this.destroyed = false;
+    this._closed = false;
+    this._aborted = false;
+    this._localEnded = Boolean(options.localEnded);
+    this._remoteEnded = Boolean(options.remoteEnded);
+    this._responded = false;
+    this._receivedResponse = false;
+    this._sendWindow = this.session.remoteSettings.initialWindowSize ?? 65535;
+    this._recvWindowTarget = this.session.localSettings.initialWindowSize ?? 65535;
+    this._recvWindow = this._recvWindowTarget;
+    this._recvConsumed = 0;
+    this._firstRx = null;
+    this._rxChunks = null;
+    this._rxHead = 0;
+    this._readWaiter = null;
+    this._readAllWaiter = null;
+    this._paused = false;
+    this._flowing = false;
+    this._writeQueue = null;
+    this._pendingFinalCb = null;
+    this._deadline = 0;
+    this._timeoutCb = null;
+    this._smallTimeoutTimer = null;
+    this._onFastFinalize = null;
+    return this;
   }
 
   get closed() {
@@ -441,32 +476,30 @@ export class VoidH2Stream extends EventEmitter {
     const isBuf = !isStr && Buffer.isBuffer(body);
 
     const maxFrame = session.remoteSettings.maxFrameSize ?? 16384;
-    if (isStr) {
-      const maxStrBytes = body.length * 3;
-      if (maxStrBytes <= 4096 && maxStrBytes <= maxFrame) {
-        const available = Math.min(this._sendWindow, session._remoteWindow);
-        if (maxStrBytes <= available) {
-          const tx = session._reserveTx(65536);
-          if (tx !== null) {
-            const { buf: slab, off } = tx;
-            const hpackLen = session._encoder.encodeInto(outHeaders, slab, off + 9);
-            if (hpackLen <= maxFrame) {
-              writeFrameHeader(slab, off, hpackLen, H2_FRAME.HEADERS, H2_FLAG.END_HEADERS, this.id);
-              const dataHdrOff = off + 9 + hpackLen;
-              const bodyOff = dataHdrOff + 9;
-              const bodyLen = slab.write(body, bodyOff, 'utf8');
-              writeFrameHeader(slab, dataHdrOff, bodyLen, H2_FRAME.DATA, H2_FLAG.END_STREAM, this.id);
-              const totalLen = (bodyOff - off) + bodyLen;
-              session._commitTx(totalLen);
-              this._sendWindow -= bodyLen;
-              session._remoteWindow -= bodyLen;
-              session._writeDirect(slab.subarray(off, off + totalLen));
-              this._localEnded = true;
-              this.writableEnded = true;
-              this.writable = false;
-              this._checkComplete();
-              return this;
-            }
+    const maxStrBytes = isStr ? body.length * 3 : 0;
+    if (isStr && maxStrBytes <= 4096 && maxStrBytes <= maxFrame) {
+      const available = Math.min(this._sendWindow, session._remoteWindow);
+      if (maxStrBytes <= available) {
+        const tx = session._reserveTx(16384);
+        if (tx !== null) {
+          const { buf: slab, off } = tx;
+          const hpackLen = session._encoder.encodeInto(outHeaders, slab, off + 9);
+          if (hpackLen <= maxFrame) {
+            writeFrameHeader(slab, off, hpackLen, H2_FRAME.HEADERS, H2_FLAG.END_HEADERS, this.id);
+            const dataHdrOff = off + 9 + hpackLen;
+            const bodyOff = dataHdrOff + 9;
+            const bodyLen = slab.write(body, bodyOff, 'utf8');
+            writeFrameHeader(slab, dataHdrOff, bodyLen, H2_FRAME.DATA, H2_FLAG.END_STREAM, this.id);
+            const totalLen = (bodyOff - off) + bodyLen;
+            session._commitTx(totalLen);
+            this._sendWindow -= bodyLen;
+            session._remoteWindow -= bodyLen;
+            session._writeSlabDirect(slab, off, totalLen);
+            this._localEnded = true;
+            this.writableEnded = true;
+            this.writable = false;
+            this._checkComplete();
+            return this;
           }
         }
       }
@@ -483,8 +516,33 @@ export class VoidH2Stream extends EventEmitter {
     }
 
     const available = Math.min(this._sendWindow, session._remoteWindow);
+    if (buf.length <= 4096 && buf.length <= available && buf.length <= maxFrame) {
+      const tx = session._reserveTx(16384);
+      if (tx !== null) {
+        const { buf: slab, off } = tx;
+        const hpackLen = session._encoder.encodeInto(outHeaders, slab, off + 9);
+        if (hpackLen <= maxFrame && (9 + hpackLen + 9 + buf.length) <= 16384) {
+          writeFrameHeader(slab, off, hpackLen, H2_FRAME.HEADERS, H2_FLAG.END_HEADERS, this.id);
+          const dataHdrOff = off + 9 + hpackLen;
+          writeFrameHeader(slab, dataHdrOff, buf.length, H2_FRAME.DATA, H2_FLAG.END_STREAM, this.id);
+          const bodyOff = dataHdrOff + 9;
+          buf.copy(slab, bodyOff);
+          const totalLen = 9 + hpackLen + 9 + buf.length;
+          session._commitTx(totalLen);
+          this._sendWindow -= buf.length;
+          session._remoteWindow -= buf.length;
+          session._writeSlabDirect(slab, off, totalLen);
+          this._localEnded = true;
+          this.writableEnded = true;
+          this.writable = false;
+          this._checkComplete();
+          return this;
+        }
+      }
+    }
+
     if (buf.length <= available && buf.length <= maxFrame) {
-      const tx = session._reserveTx(65536);
+      const tx = session._reserveTx(16384);
       if (tx !== null) {
         const { buf: slab, off } = tx;
         const hpackLen = session._encoder.encodeInto(outHeaders, slab, off + 9);
@@ -493,7 +551,8 @@ export class VoidH2Stream extends EventEmitter {
           const dataHdrOff = off + 9 + hpackLen;
           writeFrameHeader(slab, dataHdrOff, buf.length, H2_FRAME.DATA, H2_FLAG.END_STREAM, this.id);
           const hdrTotal = 9 + hpackLen + 9;
-          session._commitTx(hdrTotal);
+          session._flushTxBatch();
+          session._markSlabUsed(hdrTotal);
           this._sendWindow -= buf.length;
           session._remoteWindow -= buf.length;
           session._writeScatter2(slab.subarray(off, off + hdrTotal), buf);
@@ -510,6 +569,42 @@ export class VoidH2Stream extends EventEmitter {
     session._sendHeadersFrame(this.id, outHeaders, false);
     this.end(buf);
     return this;
+  }
+
+  respondPrepared(preRes) {
+    if (this._closed || this.destroyed || this._responded) return this;
+    this._responded = true;
+    this._touchTimer();
+
+    const session = this.session;
+    const body = preRes._bodyBuf;
+    const bodyLen = body !== null ? body.length : 0;
+    const maxFrame = session.remoteSettings.maxFrameSize ?? 16384;
+    const totalLen = preRes.buffer.length;
+    const available = Math.min(this._sendWindow, session._remoteWindow);
+
+    if (totalLen <= 16384 && bodyLen <= available && bodyLen <= maxFrame && preRes.hpackBlock.length <= maxFrame && session._connected && !session.socket.writableNeedDrain) {
+      const tx = session._reserveTx(totalLen);
+      if (tx !== null) {
+        preRes.buffer.copy(tx.buf, tx.off);
+        tx.buf.writeUInt32BE(this.id, tx.off + 5);
+        if (preRes.dataOffset !== -1) {
+          tx.buf.writeUInt32BE(this.id, tx.off + preRes.dataOffset + 5);
+        }
+        session._commitTx(totalLen);
+        this._sendWindow -= bodyLen;
+        session._remoteWindow -= bodyLen;
+        session._writeSlabDirect(tx.buf, tx.off, totalLen);
+        this._localEnded = true;
+        this.writableEnded = true;
+        this.writable = false;
+        this._checkComplete();
+        return this;
+      }
+    }
+
+    const outHeaders = { ':status': String(preRes.status), ...preRes.headers };
+    return this.respondAndEnd(outHeaders, body);
   }
 
   additionalHeaders(headers = {}) {
@@ -646,7 +741,7 @@ export class VoidH2Stream extends EventEmitter {
       this.emit('finish');
       this._checkComplete();
     } else {
-      this._pendingFinalCb = callback ?? (() => {});
+      this._pendingFinalCb = callback ?? (() => { });
       this._flushWrites();
     }
     return this;
@@ -870,7 +965,8 @@ export class VoidH2Stream extends EventEmitter {
     this._clearTimers();
     this.session._streams.delete(this.id);
     this.session._checkIdleClose();
-    if (this._onFastFinalize !== null) {
+    const hasFastHook = this._onFastFinalize !== null;
+    if (hasFastHook) {
       const fn = this._onFastFinalize;
       this._onFastFinalize = null;
       fn();
@@ -881,6 +977,7 @@ export class VoidH2Stream extends EventEmitter {
         this.writable = false;
         this.readable = false;
         if (this._eventsCount > 0) this.emit('close');
+        if (!hasFastHook) this.session._recycleStream(this);
       } else {
         this.once('end', () => {
           if (!this.destroyed) {
@@ -954,27 +1051,32 @@ export class VoidH2Session extends EventEmitter {
 
     const defaultSettings = isServer
       ? {
-          headerTableSize: 4096,
-          enablePush: false,
-          initialWindowSize: 65535,
-          maxFrameSize: 16384,
-          maxConcurrentStreams: 1000,
-          maxHeaderListSize: 65535,
-          enableConnectProtocol: false
-        }
+        headerTableSize: 4096,
+        enablePush: false,
+        initialWindowSize: 65535,
+        maxFrameSize: 16384,
+        maxConcurrentStreams: 1000,
+        maxHeaderListSize: 65535,
+        enableConnectProtocol: false
+      }
       : {
-          headerTableSize: 65536,
-          enablePush: false,
-          initialWindowSize: 6291456,
-          maxHeaderListSize: 262144
-        };
+        headerTableSize: 65536,
+        enablePush: false,
+        initialWindowSize: 6291456,
+        maxHeaderListSize: 262144
+      };
 
-    this._wireSettings = isServer
-      ? { ...defaultSettings, ...settings }
-      : { ...defaultSettings, ...settings };
+    this._wireSettings = { ...defaultSettings, ...settings };
 
     if (!isServer && this._wireSettings.enableConnectProtocol === false) {
       delete this._wireSettings.enableConnectProtocol;
+    }
+
+    this._prefacePairs = [];
+    for (const [key, id] of Object.entries(SETTING_NAME_TO_ID)) {
+      const val = this._wireSettings[key];
+      if (val === undefined) continue;
+      this._prefacePairs.push([id, (typeof val === 'boolean' ? (val ? 1 : 0) : val) >>> 0]);
     }
 
     this.localSettings = {
@@ -1007,7 +1109,11 @@ export class VoidH2Session extends EventEmitter {
     this.destroyed = false;
 
     const encMax = sessionOptions.maxDeflateDynamicTableSize ?? 4096;
-    this._encoder = new HpackEncoder(encMax);
+    this._encoder = new HpackEncoder(Math.min(4096, encMax));
+    this._encoder.protocolMaxSize = encMax;
+    if (encMax < 4096) {
+      this._encoder.updateMaxTableSize(encMax);
+    }
     this._decoder = new HpackDecoder(
       this.localSettings.headerTableSize ?? 4096,
       this.localSettings.maxHeaderListSize ?? 65535
@@ -1020,9 +1126,9 @@ export class VoidH2Session extends EventEmitter {
     this._localWindowTarget = sessionOptions.connectionWindowSize !== undefined
       ? Math.min(MAX_WINDOW_LIMIT, Math.max(65535, sessionOptions.connectionWindowSize))
       : Math.min(
-          MAX_WINDOW_LIMIT,
-          Math.max(1024 * 1024, (this.localSettings.initialWindowSize ?? 65535) * 4)
-        );
+        MAX_WINDOW_LIMIT,
+        Math.max(1024 * 1024, (this.localSettings.initialWindowSize ?? 65535) * 4)
+      );
     this._localWindow = 65535;
     this._localConsumed = 0;
     this._remoteWindow = 65535;
@@ -1055,11 +1161,31 @@ export class VoidH2Session extends EventEmitter {
     this._txSlab = null;
     this._txSlabAlt = null;
     this._txOff = 0;
+    this._batchStart = 0;
+    this._inDataBatch = false;
+    this._batchFlushScheduled = false;
     this._hdrRing = null;
     this._hdrOff = 0;
     this._fastServerHandler = null;
+    this._streamPool = [];
 
+    this._prefaceSentEarly = false;
     this._bindSocket();
+  }
+
+  _acquireServerStream(sid, remoteEnded) {
+    const pool = this._streamPool;
+    if (pool.length > 0) {
+      const s = pool.pop();
+      return s._reset(sid, { remoteEnded });
+    }
+    return new VoidH2Stream(sid, this, { remoteEnded });
+  }
+
+  _recycleStream(stream) {
+    if (stream._eventsCount === 0 && this._streamPool.length < 256 && !this.destroyed && !this.closed) {
+      this._streamPool.push(stream);
+    }
   }
 
   _allocHdr(size) {
@@ -1074,6 +1200,15 @@ export class VoidH2Session extends EventEmitter {
     return this._hdrRing.subarray(off, off + size);
   }
 
+  _flushTxBatch() {
+    this._batchFlushScheduled = false;
+    if (this._txSlab !== null && this._txOff > this._batchStart && this._connected && !this.destroyed && !this.closed && this.socket.writable) {
+      const slice = this._txSlab.subarray(this._batchStart, this._txOff);
+      this._batchStart = this._txOff;
+      this.socket.write(slice);
+    }
+  }
+
   _reserveTx(needed) {
     if (!this._connected || needed > TX_SLAB_SIZE) {
       return null;
@@ -1082,17 +1217,27 @@ export class VoidH2Session extends EventEmitter {
       this._txSlab = Buffer.allocUnsafe(TX_SLAB_SIZE);
       this._txSlabAlt = Buffer.allocUnsafe(TX_SLAB_SIZE);
       this._txOff = 0;
+      this._batchStart = 0;
     } else if (this._txOff + needed > TX_SLAB_SIZE) {
+      if (this._txOff > this._batchStart && !this.destroyed && !this.closed && this.socket.writable) {
+        this.socket.write(this._txSlab.subarray(this._batchStart, this._txOff));
+      }
       const tmp = this._txSlab;
       this._txSlab = this._txSlabAlt;
       this._txSlabAlt = tmp;
       this._txOff = 0;
+      this._batchStart = 0;
     }
     return { buf: this._txSlab, off: this._txOff };
   }
 
   _commitTx(used) {
     this._txOff += used;
+  }
+
+  _markSlabUsed(used) {
+    this._txOff += used;
+    this._batchStart = this._txOff;
   }
 
   _allocTx(len) {
@@ -1103,15 +1248,39 @@ export class VoidH2Session extends EventEmitter {
       this._txSlab = Buffer.allocUnsafe(TX_SLAB_SIZE);
       this._txSlabAlt = Buffer.allocUnsafe(TX_SLAB_SIZE);
       this._txOff = 0;
+      this._batchStart = 0;
     } else if (this._txOff + len > TX_SLAB_SIZE) {
+      if (this._txOff > this._batchStart && !this.destroyed && !this.closed && this.socket.writable) {
+        this.socket.write(this._txSlab.subarray(this._batchStart, this._txOff));
+      }
       const tmp = this._txSlab;
       this._txSlab = this._txSlabAlt;
       this._txSlabAlt = tmp;
       this._txOff = 0;
+      this._batchStart = 0;
     }
     const start = this._txOff;
     this._txOff = start + len;
+    this._batchStart = this._txOff;
     return this._txSlab.subarray(start, start + len);
+  }
+
+  _writeSlabDirect(buf, off, len) {
+    if (this.destroyed || this.closed || !this.socket.writable) return false;
+    if (!this._connected) {
+      this._preConnectWrites.push(buf.subarray(off, off + len));
+      return true;
+    }
+    this._touchIdle();
+    if (buf === this._txSlab && off + len === this._txOff && (this._inDataBatch || this._txOff - this._batchStart <= TX_SLAB_SIZE)) {
+      if (!this._inDataBatch && !this._batchFlushScheduled) {
+        this._batchFlushScheduled = true;
+        queueMicrotask(() => this._flushTxBatch());
+      }
+      return true;
+    }
+    this._flushTxBatch();
+    return this.socket.write(buf.subarray(off, off + len));
   }
 
   _writeScatter2(a, b) {
@@ -1120,6 +1289,7 @@ export class VoidH2Session extends EventEmitter {
       this._preConnectWrites.push(a, b);
       return true;
     }
+    this._flushTxBatch();
     this._touchIdle();
     this._cork();
     this.socket.write(a);
@@ -1132,6 +1302,7 @@ export class VoidH2Session extends EventEmitter {
       this._preConnectWrites.push(a, b, c, d);
       return true;
     }
+    this._flushTxBatch();
     this._touchIdle();
     this._cork();
     this.socket.write(a);
@@ -1167,6 +1338,10 @@ export class VoidH2Session extends EventEmitter {
       if (readyNow) {
         this._onClientReady();
       } else {
+        if (this.encrypted && this.sessionOptions._earlyPreface) {
+          this._sendPreface();
+          this._prefaceSentEarly = true;
+        }
         const readyEvent = this.encrypted ? 'secureConnect' : 'connect';
         s.once(readyEvent, () => this._onClientReady());
       }
@@ -1213,6 +1388,7 @@ export class VoidH2Session extends EventEmitter {
   }
 
   _cork() {
+    this._flushTxBatch();
     if (!this._corked && this._connected && !this.destroyed && !this.closed && this.socket.writable) {
       this._corked = true;
       this.socket.cork?.();
@@ -1233,7 +1409,9 @@ export class VoidH2Session extends EventEmitter {
     if (this._connected || this.destroyed || this.closed) return;
     this._connected = true;
     this.alpnProtocol = this.socket.alpnProtocol || 'h2';
-    this._sendPreface();
+    if (!this._prefaceSentEarly) {
+      this._sendPreface();
+    }
 
     if (this._preConnectWrites.length > 0) {
       const queued = this._preConnectWrites;
@@ -1245,19 +1423,26 @@ export class VoidH2Session extends EventEmitter {
   }
 
   _sendPreface() {
-    const settingsFrame = buildSettingsFrame(this._wireSettings);
-    const delta = this._localWindowTarget - 65535;
+    const delta = Math.max(0, this._localWindowTarget - 65535);
     if (delta > 0) {
       this._localWindow += delta;
-      const wu = buildWindowUpdateFrame(0, delta);
-      const out = this._isServer
-        ? Buffer.concat([settingsFrame, wu])
-        : Buffer.concat([H2_PREFACE, settingsFrame, wu]);
-      this.socket.write(out);
-    } else {
-      const out = this._isServer ? settingsFrame : Buffer.concat([H2_PREFACE, settingsFrame]);
-      this.socket.write(out);
     }
+    const out = VoidHpack.getCachedPreface(this._isServer, this._prefacePairs, delta);
+    this.socket.write(out);
+  }
+
+  _writeWindowUpdate(sid, inc) {
+    if (this.destroyed || this.closed || !this.socket.writable) return;
+    const tx = this._reserveTx(13);
+    if (tx !== null) {
+      const { buf, off } = tx;
+      writeFrameHeader(buf, off, 4, H2_FRAME.WINDOW_UPDATE, 0, sid);
+      buf.writeUInt32BE(inc & 0x7fffffff, off + 9);
+      this._commitTx(13);
+      this._writeSlabDirect(buf, off, 13);
+      return;
+    }
+    this._writeRaw(buildWindowUpdateFrame(sid, inc));
   }
 
   _writeDirect(buf) {
@@ -1266,6 +1451,7 @@ export class VoidH2Session extends EventEmitter {
       this._preConnectWrites.push(buf);
       return true;
     }
+    this._flushTxBatch();
     this._touchIdle();
     return this.socket.write(buf);
   }
@@ -1276,6 +1462,7 @@ export class VoidH2Session extends EventEmitter {
       this._preConnectWrites.push(buf);
       return true;
     }
+    this._flushTxBatch();
     this._touchIdle();
     this._cork();
     return this.socket.write(buf);
@@ -1327,15 +1514,23 @@ export class VoidH2Session extends EventEmitter {
       target = Buffer.allocUnsafe(est);
     }
     const hpackLen = this._encoder.encodeInto(headers, target, off + 9);
-    if (tx !== null) this._commitTx(9 + hpackLen);
     const maxFrame = this.remoteSettings.maxFrameSize ?? 16384;
-    this._sendEncodedHeadersSlice(sid, target, off, hpackLen, endStream, maxFrame);
+    this._sendEncodedHeadersSlice(sid, target, off, hpackLen, endStream, maxFrame, tx !== null);
   }
 
-  _sendEncodedHeadersSlice(sid, buf, off, hpackLen, endStream, maxFrame) {
+  _sendEncodedHeadersSlice(sid, buf, off, hpackLen, endStream, maxFrame, isSlab = false) {
     if (hpackLen <= maxFrame) {
       const flags = H2_FLAG.END_HEADERS | (endStream ? H2_FLAG.END_STREAM : 0);
       writeFrameHeader(buf, off, hpackLen, H2_FRAME.HEADERS, flags, sid);
+      if (isSlab && this._connected && buf === this._txSlab) {
+        this._commitTx(9 + hpackLen);
+        this._writeSlabDirect(buf, off, 9 + hpackLen);
+        return;
+      }
+      if (isSlab) {
+        this._flushTxBatch();
+        this._markSlabUsed(9 + hpackLen);
+      }
       const frame = buf.subarray(off, off + 9 + hpackLen);
       if (endStream) {
         this._writeDirect(frame);
@@ -1345,6 +1540,10 @@ export class VoidH2Session extends EventEmitter {
       return;
     }
 
+    if (isSlab) {
+      this._flushTxBatch();
+      this._markSlabUsed(9 + hpackLen);
+    }
     this._sendPreEncodedHeaders(sid, buf.subarray(off + 9, off + 9 + hpackLen), endStream, maxFrame);
   }
 
@@ -1370,24 +1569,12 @@ export class VoidH2Session extends EventEmitter {
       return;
     }
 
+    this._flushTxBatch();
     this._cork();
     if (data.length <= maxFrame) {
-      if (data.length <= 1024) {
-        const frame = Buffer.allocUnsafe(9 + data.length);
-        frame[0] = (data.length >>> 16) & 0xff;
-        frame[1] = (data.length >>> 8) & 0xff;
-        frame[2] = data.length & 0xff;
-        frame[3] = H2_FRAME.DATA;
-        frame[4] = flags;
-        frame[5] = (sid >>> 24) & 0x7f;
-        frame[6] = (sid >>> 16) & 0xff;
-        frame[7] = (sid >>> 8) & 0xff;
-        frame[8] = sid & 0xff;
-        data.copy(frame, 9);
-        this.socket.write(frame);
-        return;
-      }
-      this.socket.write(buildFrameHeader(data.length, H2_FRAME.DATA, flags, sid));
+      const hdr = this._allocHdr(9);
+      writeFrameHeader(hdr, 0, data.length, H2_FRAME.DATA, flags, sid);
+      this.socket.write(hdr);
       this.socket.write(data);
       return;
     }
@@ -1396,7 +1583,9 @@ export class VoidH2Session extends EventEmitter {
       const chunkLen = Math.min(maxFrame, data.length - offset);
       const isLast = offset + chunkLen >= data.length;
       const f = (isLast && endStream) ? H2_FLAG.END_STREAM : 0;
-      this.socket.write(buildFrameHeader(chunkLen, H2_FRAME.DATA, f, sid));
+      const hdr = this._allocHdr(9);
+      writeFrameHeader(hdr, 0, chunkLen, H2_FRAME.DATA, f, sid);
+      this.socket.write(hdr);
       this.socket.write(data.subarray(offset, offset + chunkLen));
       offset += chunkLen;
     }
@@ -1583,7 +1772,26 @@ export class VoidH2Session extends EventEmitter {
       const hpackLen = this._encoder.encodeInto(headers, target, off + 9);
 
       if (payload.length <= available && payload.length <= maxFrame && hpackLen <= maxFrame) {
-        if (tx !== null) this._commitTx(9 + hpackLen + 9);
+        const totalBytes = 9 + hpackLen + 9 + payload.length;
+        if (tx !== null && payload.length <= 4096 && off + totalBytes <= TX_SLAB_SIZE) {
+          this._commitTx(totalBytes);
+          writeFrameHeader(target, off, hpackLen, H2_FRAME.HEADERS, H2_FLAG.END_HEADERS, sid);
+          const dataHdrOff = off + 9 + hpackLen;
+          writeFrameHeader(target, dataHdrOff, payload.length, H2_FRAME.DATA, H2_FLAG.END_STREAM, sid);
+          payload.copy(target, dataHdrOff + 9);
+          entry._sendWindow -= payload.length;
+          this._remoteWindow -= payload.length;
+          if (this._connected && target === this._txSlab) {
+            this._writeSlabDirect(target, off, totalBytes);
+          } else {
+            this._writeDirect(target.subarray(off, off + totalBytes));
+          }
+          return entry;
+        }
+        if (tx !== null) {
+          this._flushTxBatch();
+          this._markSlabUsed(9 + hpackLen + 9);
+        }
         writeFrameHeader(target, off, hpackLen, H2_FRAME.HEADERS, H2_FLAG.END_HEADERS, sid);
         const dataHdrOff = off + 9 + hpackLen;
         writeFrameHeader(target, dataHdrOff, payload.length, H2_FRAME.DATA, H2_FLAG.END_STREAM, sid);
@@ -1593,9 +1801,8 @@ export class VoidH2Session extends EventEmitter {
         return entry;
       }
 
-      if (tx !== null) this._commitTx(9 + hpackLen);
       this._cork();
-      this._sendEncodedHeadersSlice(sid, target, off, hpackLen, false, maxFrame);
+      this._sendEncodedHeadersSlice(sid, target, off, hpackLen, false, maxFrame, tx !== null);
       if (payload.length <= available) {
         entry._sendWindow -= payload.length;
         this._remoteWindow -= payload.length;
@@ -1603,7 +1810,7 @@ export class VoidH2Session extends EventEmitter {
       } else {
         entry._localEnded = false;
         entry._writeQueue = [{ chunk: payload, offset: 0, cb: null }];
-        entry._pendingFinalCb = () => {};
+        entry._pendingFinalCb = () => { };
         this._flushFastWrites(entry);
       }
     }
@@ -1659,6 +1866,17 @@ export class VoidH2Session extends EventEmitter {
 
     if (!hasBody && hpackBlock.length <= maxFrame) {
       this._streams.set(sid, entry);
+      if (prepared.headersFrame.length <= 4096 && this._connected && !this.socket.writableNeedDrain) {
+        const tx = this._reserveTx(prepared.headersFrame.length);
+        if (tx !== null) {
+          prepared.headersFrame.copy(tx.buf, tx.off);
+          tx.buf[tx.off + 4] = H2_FLAG.END_HEADERS | H2_FLAG.END_STREAM;
+          tx.buf.writeUInt32BE(sid, tx.off + 5);
+          this._commitTx(prepared.headersFrame.length);
+          this._writeSlabDirect(tx.buf, tx.off, prepared.headersFrame.length);
+          return entry;
+        }
+      }
       const hdr9 = this._allocHdr(9);
       writeFrameHeader(hdr9, 0, hpackBlock.length, H2_FRAME.HEADERS, H2_FLAG.END_HEADERS | H2_FLAG.END_STREAM, sid);
       this._writeScatter2(hdr9, hpackBlock);
@@ -1668,6 +1886,24 @@ export class VoidH2Session extends EventEmitter {
     const available = Math.min(entry._sendWindow, this._remoteWindow);
     if (hasBody && payload.length <= available && payload.length <= maxFrame && hpackBlock.length <= maxFrame) {
       this._streams.set(sid, entry);
+      const totalBytes = 9 + hpackBlock.length + 9 + payload.length;
+      if (totalBytes <= 4096 && this._connected && !this.socket.writableNeedDrain) {
+        const tx = this._reserveTx(totalBytes);
+        if (tx !== null) {
+          const { buf, off } = tx;
+          prepared.headersFrame.copy(buf, off);
+          buf[off + 4] = H2_FLAG.END_HEADERS;
+          buf.writeUInt32BE(sid, off + 5);
+          const dataHdrOff = off + prepared.headersFrame.length;
+          writeFrameHeader(buf, dataHdrOff, payload.length, H2_FRAME.DATA, H2_FLAG.END_STREAM, sid);
+          payload.copy(buf, dataHdrOff + 9);
+          this._commitTx(totalBytes);
+          entry._sendWindow -= payload.length;
+          this._remoteWindow -= payload.length;
+          this._writeSlabDirect(buf, off, totalBytes);
+          return entry;
+        }
+      }
       const hdrs = this._allocHdr(18);
       writeFrameHeader(hdrs, 0, hpackBlock.length, H2_FRAME.HEADERS, H2_FLAG.END_HEADERS, sid);
       writeFrameHeader(hdrs, 9, payload.length, H2_FRAME.DATA, H2_FLAG.END_STREAM, sid);
@@ -1777,7 +2013,7 @@ export class VoidH2Session extends EventEmitter {
         } else {
           entry._localEnded = false;
           entry._writeQueue = [{ chunk: payload, offset: 0, cb: null }];
-          entry._pendingFinalCb = () => {};
+          entry._pendingFinalCb = () => { };
           this._flushFastWrites(entry);
         }
       }
@@ -1785,6 +2021,17 @@ export class VoidH2Session extends EventEmitter {
     }
 
     if (!hasBody) {
+      if (prepared.headersFrame.length <= 4096 && this._connected && !this.socket.writableNeedDrain) {
+        const tx = this._reserveTx(prepared.headersFrame.length);
+        if (tx !== null) {
+          prepared.headersFrame.copy(tx.buf, tx.off);
+          tx.buf[tx.off + 4] = H2_FLAG.END_HEADERS | H2_FLAG.END_STREAM;
+          tx.buf.writeUInt32BE(sid, tx.off + 5);
+          this._commitTx(prepared.headersFrame.length);
+          this._writeSlabDirect(tx.buf, tx.off, prepared.headersFrame.length);
+          return entry;
+        }
+      }
       const hdr9 = this._allocHdr(9);
       writeFrameHeader(hdr9, 0, hpackBlock.length, H2_FRAME.HEADERS, H2_FLAG.END_HEADERS | H2_FLAG.END_STREAM, sid);
       this._writeScatter2(hdr9, hpackBlock);
@@ -1793,6 +2040,24 @@ export class VoidH2Session extends EventEmitter {
 
     const available = Math.min(entry._sendWindow, this._remoteWindow);
     if (payload.length <= available && payload.length <= maxFrame) {
+      const totalBytes = prepared.headersFrame.length + 9 + payload.length;
+      if (totalBytes <= 4096 && this._connected && !this.socket.writableNeedDrain) {
+        const tx = this._reserveTx(totalBytes);
+        if (tx !== null) {
+          const { buf, off } = tx;
+          prepared.headersFrame.copy(buf, off);
+          buf[off + 4] = H2_FLAG.END_HEADERS;
+          buf.writeUInt32BE(sid, off + 5);
+          const dataHdrOff = off + prepared.headersFrame.length;
+          writeFrameHeader(buf, dataHdrOff, payload.length, H2_FRAME.DATA, H2_FLAG.END_STREAM, sid);
+          payload.copy(buf, dataHdrOff + 9);
+          this._commitTx(totalBytes);
+          entry._sendWindow -= payload.length;
+          this._remoteWindow -= payload.length;
+          this._writeSlabDirect(buf, off, totalBytes);
+          return entry;
+        }
+      }
       const hdrs = this._allocHdr(18);
       writeFrameHeader(hdrs, 0, hpackBlock.length, H2_FRAME.HEADERS, H2_FLAG.END_HEADERS, sid);
       writeFrameHeader(hdrs, 9, payload.length, H2_FRAME.DATA, H2_FLAG.END_STREAM, sid);
@@ -1809,7 +2074,7 @@ export class VoidH2Session extends EventEmitter {
     this._writeRaw(hpackBlock);
     entry._localEnded = false;
     entry._writeQueue = [{ chunk: payload, offset: 0, cb: null }];
-    entry._pendingFinalCb = () => {};
+    entry._pendingFinalCb = () => { };
     this._flushFastWrites(entry);
     return entry;
   }
@@ -1835,6 +2100,7 @@ export class VoidH2Session extends EventEmitter {
       return;
     }
 
+    this._flushTxBatch();
     const s = this.socket;
     const needCork = !this._corked;
     if (needCork) s.cork?.();
@@ -2151,11 +2417,8 @@ export class VoidH2Session extends EventEmitter {
     }
 
     const maxRecvFrame = this.localSettings.maxFrameSize ?? 16384;
-    const canCork = this._connected && this.socket.writable && !this._corked;
-    if (canCork) {
-      this._corked = true;
-      this.socket.cork?.();
-    }
+    const prevBatch = this._inDataBatch;
+    this._inDataBatch = true;
 
     try {
       while (off < rxLen && !this.destroyed) {
@@ -2209,9 +2472,13 @@ export class VoidH2Session extends EventEmitter {
         this._handleFrame(type, flags, sid, payload);
       }
     } finally {
-      if (canCork && this._corked && !this._uncorkScheduled) {
-        this._corked = false;
-        if (!this.destroyed) this.socket.uncork?.();
+      this._inDataBatch = prevBatch;
+      if (!prevBatch) {
+        this._flushTxBatch();
+        if (this._corked && !this._uncorkScheduled) {
+          this._corked = false;
+          if (!this.destroyed) this.socket.uncork?.();
+        }
       }
     }
 
@@ -2251,7 +2518,7 @@ export class VoidH2Session extends EventEmitter {
         const inc = this._localConsumed;
         this._localConsumed = 0;
         this._localWindow += inc;
-        this._writeRaw(buildWindowUpdateFrame(0, inc));
+        this._writeWindowUpdate(0, inc);
       }
     }
 
@@ -2309,7 +2576,7 @@ export class VoidH2Session extends EventEmitter {
             const inc = stream._recvConsumed;
             stream._recvConsumed = 0;
             stream._recvWindow += inc;
-            this._writeRaw(buildWindowUpdateFrame(stream.id, inc));
+            this._writeWindowUpdate(stream.id, inc);
           }
         }
       }
@@ -2394,7 +2661,7 @@ export class VoidH2Session extends EventEmitter {
       const inc = this._localConsumed;
       this._localConsumed = 0;
       this._localWindow += inc;
-      this._writeRaw(buildWindowUpdateFrame(0, inc));
+      this._writeWindowUpdate(0, inc);
     }
 
     let data = payload;
@@ -2580,7 +2847,7 @@ export class VoidH2Session extends EventEmitter {
         return;
       }
 
-      const stream = new VoidH2Stream(sid, this, { remoteEnded: endStream });
+      const stream = this._acquireServerStream(sid, endStream);
       this._streams.set(sid, stream);
       if (this._fastServerHandler !== null) {
         this._fastServerHandler(stream, headers);

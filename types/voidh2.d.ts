@@ -144,7 +144,28 @@ export class VoidHpackTemplate {
   getHeaders(): IncomingHttpHeaders;
 }
 
+export interface VoidHpackPrepareResponseSpec {
+  status?: number;
+  headers?: Record<string, string | number | string[]>;
+  body?: string | Buffer | Uint8Array | Record<string, unknown> | null;
+  huffman?: boolean;
+  indexed?: boolean;
+  sensitive?: string[];
+}
+
+export class VoidHpackResponseTemplate {
+  status: number;
+  huffman: boolean;
+  indexed: boolean;
+  headers: Record<string, string | string[]>;
+  hpackBlock: Buffer;
+  buffer: Buffer;
+  dataOffset: number;
+  constructor(spec?: VoidHpackPrepareResponseSpec);
+}
+
 export function prepareHeaders(spec?: VoidHpackPrepareSpec): VoidHpackTemplate;
+export function prepareResponse(spec?: VoidHpackPrepareResponseSpec): VoidHpackResponseTemplate;
 
 export function huffmanEncode(buf: Buffer): Buffer;
 export function huffmanDecode(buf: Buffer): Buffer;
@@ -487,6 +508,7 @@ export class H2Context {
   pushJson(assetPath: string, data: unknown, headers?: Record<string, string | number | string[]>): Promise<boolean>;
   sse(): SseWriter;
   send(body?: string | Buffer | Uint8Array | null, statusCode?: number): Promise<void>;
+  sendPrepared(preRes: VoidHpackResponseTemplate): void;
   json(data: unknown, statusCode?: number): Promise<void>;
   voidOk(data?: unknown, statusCode?: number): Promise<void>;
   text(content: string, statusCode?: number): Promise<void>;
@@ -547,6 +569,7 @@ export interface ServerOptions {
   preset?: H2PresetName;
   fastest?: boolean;
   telemetry?: boolean;
+  service?: (ctx: H2Context) => unknown;
   settings?: H2Settings;
   sessionOptions?: H2SessionOptions;
   tls?: Record<string, unknown> & { cipherProfile?: VoidCipherProfileName; ticketKeys?: Buffer };
@@ -601,6 +624,7 @@ export class VoidH2Server extends EventEmitter {
   all(path: string, ...handlers: RouteHandler[]): this;
 
   updateSettings(newSettings: H2Settings): H2Settings;
+  service(handler: (ctx: H2Context) => unknown): this;
   enableFastest(): this;
   metrics(): ServerMetrics;
   health(): {
@@ -618,6 +642,7 @@ export class VoidH2Server extends EventEmitter {
 }
 
 export function createServer(options?: ServerOptions): VoidH2Server;
+export function createService(handler: (ctx: H2Context) => unknown, options?: ServerOptions): VoidH2Server;
 
 export interface ClientOptions {
   preset?: H2PresetName;
@@ -733,6 +758,7 @@ export const VoidHpack: Readonly<{
     indexed?: boolean;
   }): Buffer;
   prepare(spec?: VoidHpackPrepareSpec): VoidHpackTemplate;
+  prepareResponse(spec?: VoidHpackPrepareResponseSpec): VoidHpackResponseTemplate;
 }>;
 
 export class VoidWire extends EventEmitter {
